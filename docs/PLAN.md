@@ -97,43 +97,95 @@ flowchart LR
      * **非同期（リアルタイム連携）**: 外部 `juiz` とは通常のブローカー経由で Topic / Operation 通信。
      * **ステップ同期（ロックステップ連携）**: 外部 `juiz` 側にもステップ実行トリガ（Operation）を持たせることで、外部 `juiz` の処理完了を待って次の物理ステップを進める同期実行も実装可能（ネットワーク遅延分だけ実行速度は低下するトレードオフあり）。
 
+### リポジトリ・ディレクトリ構成案
+
+1 PR = 1 タスクで開発しやすいよう、バックエンド（Cargo ワークスペース）・フロントエンド・コンテナ定義を明確に分離します。
+
+```text
+campo/
+├── Cargo.toml                  # Rust ワークスペース定義
+├── crates/
+│   ├── campo_server/           # axum Web / WS / REST / MCP サーバ & juiz_app 統合
+│   ├── sim_physics/            # PhysicsEngine トレイト & rapier3d 実装 (feature 切替)
+│   └── sim_urdf/               # urdf-rs ラッパー & モデルストレージ管理
+├── frontend/                   # React + TypeScript + Vite + Three.js
+├── docker/
+│   ├── Dockerfile              # マルチステージビルド (Node + Rust -> debian:bookworm-slim)
+│   └── compose.yaml            # ローカル起動・/data ボリュームマウント設定
+├── .github/
+│   └── workflows/
+│       └── ci.yml              # Rust (fmt, clippy, test) + Frontend (lint, test, build) + Docker build
+└── docs/
+    └── PLAN.md
+```
+
+### CI・テスト方針（`AGENTS.md` 準拠）
+* **テストファースト（TDD）**: 機能追加・仕様変更時はまず失敗するテスト（Red）を作成し、実装（Green）・リファクタリングを経て PR を提出する。
+* **CI チェック**: `.github/workflows/ci.yml` にて以下を自動検証する。
+  * Rust: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test --workspace`
+  * Frontend: `npm ci`, `npm run lint`, `npm test`, `npm run build`
+  * Container: `docker build`（PR 時または main マージ時のビルド確認）
+
 ---
 
-## 4. 開発マイルストーン
+## 4. 開発マイルストーン（親子 Issue 構成）
+
+[AGENTS.md](file:///home/antigravity/OpenJUIZ/campo/AGENTS.md) のルールに従い、各 Phase を **親 Issue**、各ステップ（1 会話・1 PR で完結する粒度）を **子 Issue（`【sub #<親Issue番号>】...`）** として管理します。
 
 ### Phase 1: リポジトリ構築 & `juiz` ベース Docker / 最小動作確認
-1. 新規 GitHub リポジトリの作成と環境セットアップ
-2. `juiz_core` / `juiz_app` を組み込んだ Rust バックエンド（`axum` + WebSocket）と Vite + React + Three.js フロントエンドの雛形作成
-3. `Dockerfile`（マルチステージビルド）と `docker compose up` で単一コンテナとして起動し、ブラウザ上で 3D の床・テストオブジェクトが WebSocket 経由で動くことを確認
+1. **Rust Cargo ワークスペースと CI（GitHub Actions）の雛形構築**
+   * ルート `Cargo.toml`、`crates/campo_server` の最小バイナリ・テスト、`frontend/` 雛形、`.github/workflows/ci.yml` の整備
+2. **`juiz_core` / `juiz_app` 統合型 `axum` サーバ（ヘルスチェック + WebSocket テスト配信）の実装**
+   * `OpenJUIZ/juiz`（`juiz_core` / `juiz_app`）を依存関係に組み込み、`GET /health` と WebSocket（テスト用ダミーオブジェクト姿勢を 30〜60Hz で配信）を実装
+3. **React + TypeScript + Vite + Three.js フロントエンド雛形（床・テストオブジェクト・WS 接続）の実装**
+   * Three.js による床グリッド・テストオブジェクト描画と WebSocket 経由でのリアルタイム姿勢更新
+4. **Docker マルチステージビルド（`Dockerfile` + `compose.yaml`）構築と単一コンテナ動作確認**
+   * フロントエンド静的ビルドを `campo_server` から配信し、CPU 専用単一コンテナでブラウザ動作確認
 
 ### Phase 2: URDF 読み込み & モデルストレージ
-1. モデルアップロード API（`.urdf` / メッシュ入り `.zip`）とローカルストレージ保存機能の実装
-2. フロントエンドにモデル一覧・アップロード UI を実装
-3. `urdf-rs` でパースした構造をフロントエンドへ渡し、Three.js 上に URDF ロボット（プリミティブ形状＋STL/OBJ/DAE メッシュ）を描画
+1. **モデルストレージ管理（`/data/models/<id>/` 保存・一覧・削除 API と `package://` 解決）**
+   * `sim_urdf` クレートでのメタデータ管理（`meta.json`）、モデル一覧・取得・削除 REST API 実装
+2. **URDF / メッシュ同梱 ZIP アップロード API と `urdf-rs` パーサ統合**
+   * 単体 `.urdf` / メッシュ同梱 `.zip` の展開・検証、リンク・ジョイント・ビジュアル/コリジョン情報 JSON 変換 API
+3. **フロントエンドのモデル一覧・アップロード UI と Three.js 上の URDF/メッシュ描画**
+   * モデル一覧・アップロード画面および STL/OBJ/DAE/GLB メッシュ・プリミティブ形状の 3D 描画
 
 ### Phase 3: 動力学エンジン統合（薄い抽象化層 + `rapier3d`）
-1. `sim_physics`（`PhysicsEngine` トレイトとエンジン非依存の中間型）定義と `rapier3d` 実装
-2. URDF の `link`（質量・慣性・衝突形状）と `joint`（revolute / continuous / prismatic / fixed）を物理ワールドへ変換
-3. Play / Pause / Reset / Step 実行 API と、関節目標値（PD 制御など）をスライダーや API から与えて動かす機能の実装
+1. **`sim_physics` クレート（`PhysicsEngine` トレイトとエンジン非依存中間型）の定義とユニットテスト**
+   * `RigidBodyDesc`, `ColliderDesc`, `JointDesc`, `BodyHandle`, `JointHandle` 等の抽象インターフェース定義
+2. **`rapier3d` 実装と URDF（Link / Joint）から物理ワールドへの変換実装**
+   * `revolute` / `continuous` / `prismatic` / `fixed` ジョイントおよび質量・慣性・衝突形状の構築
+3. **シミュレーション制御ループ（Play / Pause / Reset / Step API と 60Hz WS 配信）**
+   * 固定タイムステップループの実装と WebSocket によるリンク姿勢・関節状態配信
+4. **関節目標値指令（PD 制御）API とフロントエンドの関節操作スライダー UI**
+   * 目標角度・速度・トルク指令 API と、ブラウザからの対話的関節操作 UI
 
 ### Phase 4: `juiz` プロセス読込・ステップ同期 EC・外部連携
-1. シミュレータ同期型 ExecutionContext（`SimStepEC`）の実装と、シミュレータ内での外部 `juiz` プロセスロード検証
-2. ロボットの関節状態・指令値を `juiz` の Topic / Operation として公開し、外部 `juiz` システム（`teleop_twist` 等）とのブローカー通信およびオプションのステップ同期を検証
+1. **`SimStepEC`（ステップ同期 ExecutionContext）の実装と単体テスト**
+   * `juiz_core::ecs` の `ExecutionContext` / `ExecutionContextFactory` を実装し、物理ステップ `step(dt)` に同期して `execute()` を発火
+2. **シミュレータ内での外部 `juiz` プロセス動的ロード検証**
+   * `.so` / Python プロセス等の `juiz` コンポーネントをシミュレータ内 `System` として動的ロード・実行
+3. **関節状態・指令値の `juiz` Topic / Operation 公開と外部 `juiz` システム連携**
+   * 外部 `juiz` システム（`teleop_twist` 等）とのブローカー通信および非同期／ロックステップ同期の検証
 
 ### Phase 5: 簡易モデルエディタ
-1. リンク／ジョイントの階層ツリー UI 実装
-2. 選択したリンク・ジョイントのプロパティ編集（位置 `xyz`、姿勢 `rpy`、質量、色、ジョイント可動範囲）と 3D ビューへのリアルタイム反映
-3. プリミティブ（Box / Cylinder / Sphere）の追加・削除、および編集結果の URDF 保存
+1. **リンク／ジョイント階層ツリー UI の実装**
+   * 選択状態の同期と 3D ビュー上のハイライト表示
+2. **プロパティ編集パネル（`xyz` / `rpy` / 質量 / 色 / 可動域）と 3D ビューリアルタイム反映**
+   * パラメータ編集 API とフロントエンド編集フォームの双方向連携
+3. **プリミティブ（Box / Cylinder / Sphere）の追加・削除と編集結果の URDF 保存**
+   * 編集後の URDF XML シリアライズおよび `/data/models/<id>/model.urdf` への保存
 
 ### Phase 6: MCP サーバ統合
-1. `axum` に `/mcp`（Streamable HTTP）および CLI 経由の `stdio` MCP サーバを実装
-2. AI エージェントからモデルの読み込み・姿勢確認・関節操作・簡易編集ができることを検証
+1. **`/mcp`（Streamable HTTP）および `stdio` MCP サーバ基盤の実装**
+   * `rmcp` 等を用いた `axum` `/mcp` エンドポイントと CLI `stdio` モードの実装
+2. **MCP Tools / Resources 実装と AI エージェントからの結合テスト**
+   * `list_models`, `load_model`, `spawn_primitive`, `control_simulation`, `set_joint_targets`, `edit_model_element`, `sim://state`, `sim://models/<id>/urdf` の実装と検証
 
 ---
 
-## 5. 確認・決定事項（次のステップに向けて）
+## 5. 決定事項（確定済み）
 
-作業を開始する前に、以下の方針を確認させてください：
-1. **リポジトリ名・作成先**: 例として `OpenJUIZ/juiz_sim`（または `sugarsweetrobotics/juiz_sim`）など、どの名前・場所・公開設定（Public / Private）で作成しますか？
-2. **バックエンド言語**: `OpenJUIZ/juiz` との親和性・Docker ビルドの容易さから **Rust** を第一案としていますが、C++ にしたい理由（既存 C++ 資産など）はありますか？
-3. **最初のターゲット**: まずは **Phase 1（Docker + Three.js + Rust バックエンドの最小構成）** から立ち上げてよろしいでしょうか？
+1. **リポジトリ・公開範囲**: `OpenJUIZ/campo` として構築済み。
+2. **バックエンド言語・ランタイム**: **Rust**（`OpenJUIZ/juiz` に合わせた Rust 1.89+、`axum` 0.7 系）を採用し、`juiz_core` / `juiz_app` と統合する。
+3. **開発開始ターゲット**: **Phase 1（CPU 専用 Docker + Rust バックエンド + React/Vite/Three.js フロントエンドの最小構成）** から着手し、各 Phase を親子 Issue に分割して 1 Issue = 1 PR で段階的に実装する。
