@@ -2,19 +2,35 @@ import { useEffect, useRef } from 'react';
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { applyObjectPose } from '../scene/poseTransform';
+import { type BuiltUrdfModel, buildUrdfModel } from '../scene/urdfBuilder';
+import type { ModelStructure } from '../types/model';
 import type { ObjectPose } from '../types/pose';
 
 export interface SceneCanvasProps {
   objects: ObjectPose[];
+  modelStructure?: ModelStructure | null;
+  onModelLoadError?: (message: string) => void;
 }
 
-export function SceneCanvas({ objects }: SceneCanvasProps) {
+export function SceneCanvas({
+  objects,
+  modelStructure = null,
+  onModelLoadError,
+}: SceneCanvasProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const objectsRef = useRef<ObjectPose[]>(objects);
+  const sceneRef = useRef<THREE.Scene | null>(null);
+  const dummyGroupRef = useRef<THREE.Group | null>(null);
+  const activeModelRef = useRef<BuiltUrdfModel | null>(null);
+  const onModelLoadErrorRef = useRef<SceneCanvasProps['onModelLoadError']>(onModelLoadError);
 
   useEffect(() => {
     objectsRef.current = objects;
   }, [objects]);
+
+  useEffect(() => {
+    onModelLoadErrorRef.current = onModelLoadError;
+  }, [onModelLoadError]);
 
   useEffect(() => {
     const container = containerRef.current;
@@ -38,8 +54,9 @@ export function SceneCanvas({ objects }: SceneCanvasProps) {
 
     const scene = new THREE.Scene();
     scene.background = new THREE.Color(0x111827);
+    sceneRef.current = scene;
 
-    const camera = new THREE.PerspectiveCamera(60, width / height, 0.1, 100);
+    const camera = new THREE.PerspectiveCamera(60, width / height, 0.05, 200);
     camera.position.set(2.5, 2.0, 2.5);
     camera.lookAt(0, 0.3, 0);
 
@@ -60,6 +77,11 @@ export function SceneCanvas({ objects }: SceneCanvasProps) {
     const axes = new THREE.AxesHelper(1);
     scene.add(axes);
 
+    const dummyGroup = new THREE.Group();
+    dummyGroup.name = 'dummy_objects';
+    scene.add(dummyGroup);
+    dummyGroupRef.current = dummyGroup;
+
     const boxGeometry = new THREE.BoxGeometry(0.4, 0.4, 0.4);
     const boxMaterial = new THREE.MeshStandardMaterial({
       color: 0x38bdf8,
@@ -68,7 +90,7 @@ export function SceneCanvas({ objects }: SceneCanvasProps) {
     });
     const dummyBox = new THREE.Mesh(boxGeometry, boxMaterial);
     dummyBox.position.set(0, 0.2, 0);
-    scene.add(dummyBox);
+    dummyGroup.add(dummyBox);
 
     const meshById = new Map<string, THREE.Mesh>([['dummy_box', dummyBox]]);
 
@@ -81,6 +103,10 @@ export function SceneCanvas({ objects }: SceneCanvasProps) {
     };
     window.addEventListener('resize', handleResize);
 
+    const resizeObserver =
+      typeof ResizeObserver !== 'undefined' ? new ResizeObserver(handleResize) : null;
+    resizeObserver?.observe(container);
+
     let animationFrameId = 0;
     const renderLoop = () => {
       for (const pose of objectsRef.current) {
@@ -88,7 +114,7 @@ export function SceneCanvas({ objects }: SceneCanvasProps) {
         if (!mesh) {
           mesh = new THREE.Mesh(boxGeometry, boxMaterial);
           meshById.set(pose.id, mesh);
-          scene.add(mesh);
+          dummyGroup.add(mesh);
         }
         applyObjectPose(mesh, pose);
       }
@@ -102,6 +128,14 @@ export function SceneCanvas({ objects }: SceneCanvasProps) {
     return () => {
       window.cancelAnimationFrame(animationFrameId);
       window.removeEventListener('resize', handleResize);
+      resizeObserver?.disconnect();
+      if (activeModelRef.current) {
+        scene.remove(activeModelRef.current.root);
+        activeModelRef.current.dispose();
+        activeModelRef.current = null;
+      }
+      sceneRef.current = null;
+      dummyGroupRef.current = null;
       controls.dispose();
       boxGeometry.dispose();
       boxMaterial.dispose();
@@ -112,10 +146,52 @@ export function SceneCanvas({ objects }: SceneCanvasProps) {
     };
   }, []);
 
+  useEffect(() => {
+    const scene = sceneRef.current;
+    const dummyGroup = dummyGroupRef.current;
+    if (!scene) {
+      return;
+    }
+
+    if (activeModelRef.current) {
+      scene.remove(activeModelRef.current.root);
+      activeModelRef.current.dispose();
+      activeModelRef.current = null;
+    }
+
+    if (!modelStructure) {
+      if (dummyGroup) {
+        dummyGroup.visible = true;
+      }
+      return;
+    }
+
+    if (dummyGroup) {
+      dummyGroup.visible = false;
+    }
+
+    const built = buildUrdfModel(modelStructure, {
+      onMeshError: (url, error) => {
+        onModelLoadErrorRef.current?.(`メッシュの読み込みに失敗しました (${url}): ${error.message}`);
+      },
+    });
+    activeModelRef.current = built;
+    scene.add(built.root);
+
+    return () => {
+      scene.remove(built.root);
+      built.dispose();
+      if (activeModelRef.current === built) {
+        activeModelRef.current = null;
+      }
+    };
+  }, [modelStructure]);
+
   return (
     <div
       ref={containerRef}
       data-testid="scene-canvas"
+      data-active-model={modelStructure?.name ?? ''}
       style={{
         width: '100%',
         height: '100%',

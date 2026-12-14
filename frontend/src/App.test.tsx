@@ -1,4 +1,4 @@
-import { act, render, screen } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import App from './App';
 
@@ -26,13 +26,27 @@ describe('App', () => {
 
   afterEach(() => {
     vi.unstubAllGlobals();
+    vi.restoreAllMocks();
   });
 
-  it('renders the application title, connection status, and 3D scene container', () => {
+  it('renders the application title, connection status, and 3D scene container', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify([]), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
     render(<App />);
     expect(screen.getByRole('heading', { name: 'OpenJUIZ Campo' })).toBeInTheDocument();
     expect(screen.getByTestId('connection-status')).toHaveTextContent('Connecting');
     expect(screen.getByTestId('scene-canvas')).toBeInTheDocument();
+    expect(screen.getByTestId('model-panel')).toBeInTheDocument();
+
+    await waitFor(() => {
+      expect(screen.getByText('登録されたモデルはありません')).toBeInTheDocument();
+    });
 
     act(() => {
       StubWebSocket.latest?.onopen?.(new Event('open'));
@@ -54,5 +68,72 @@ describe('App', () => {
       } as MessageEvent);
     });
     expect(screen.getByTestId('pose-telemetry')).toHaveTextContent('dummy_box');
+  });
+
+  it('loads models list and fetches structure when a model is selected', async () => {
+    const fetchMock = vi.fn((input: string | URL | Request) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === '/api/models') {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify([
+              {
+                id: 'demo-bot',
+                name: 'Demo Bot',
+                created_at: '2026-12-14T00:00:00Z',
+              },
+            ]),
+            {
+              status: 200,
+              headers: { 'Content-Type': 'application/json' },
+            },
+          ),
+        );
+      }
+      if (url === '/api/models/demo-bot/structure') {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              name: 'demo_bot_robot',
+              links: [
+                {
+                  name: 'base_link',
+                  visuals: [
+                    {
+                      origin: { xyz: [0, 0, 0], rpy: [0, 0, 0] },
+                      geometry: { type: 'box', size: [0.5, 0.5, 0.2] },
+                    },
+                  ],
+                  collisions: [],
+                },
+              ],
+              joints: [],
+              materials: [],
+            }),
+            {
+              status: 200,
+              headers: { 'Content-Type': 'application/json' },
+            },
+          ),
+        );
+      }
+      return Promise.resolve(new Response('Not Found', { status: 404 }));
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    render(<App />);
+
+    const modelBtn = await screen.findByRole('button', { name: /Demo Bot.*demo-bot/ });
+    fireEvent.click(modelBtn);
+
+    await waitFor(() => {
+      expect(screen.getByTestId('scene-canvas')).toHaveAttribute(
+        'data-active-model',
+        'demo_bot_robot',
+      );
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /デフォルト表示/ }));
+    expect(screen.getByTestId('scene-canvas')).toHaveAttribute('data-active-model', '');
   });
 });
