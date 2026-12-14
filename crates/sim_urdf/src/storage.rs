@@ -171,6 +171,15 @@ impl ModelStorage {
         })
     }
 
+    /// Reads and parses `model.urdf` into a [`ModelStructure`] with resolved mesh URLs.
+    pub fn get_model_structure(
+        &self,
+        id: &str,
+    ) -> Result<crate::ModelStructure, ModelStorageError> {
+        let urdf = self.get_urdf(id)?;
+        crate::parse_urdf(&urdf, id)
+    }
+
     /// Deletes `<data_dir>/models/<id>/` and all its contents.
     pub fn delete_model(&self, id: &str) -> Result<(), ModelStorageError> {
         validate_model_id(id)?;

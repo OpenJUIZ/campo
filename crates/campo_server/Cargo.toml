@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-axum = { version = "0.7.7", features = ["ws"] }
+axum = { version = "0.7.7", features = ["ws", "multipart"] }
 juiz_app = { git = "https://github.com/OpenJUIZ/juiz.git", default-features = false }
 juiz_core = { git = "https://github.com/OpenJUIZ/juiz.git", default-features = false }
 serde = { version = "1.0", features = ["derive"] }
@@ -16,6 +16,7 @@ tower-http = { version = "0.6", features = ["fs"] }
 
 [dev-dependencies]
 futures-util = "0.3"
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-native-roots"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "rustls-tls-native-roots"] }
 tokio-tungstenite = "0.24"
+zip = { version = "9", default-features = false, features = ["deflate"] }
 
