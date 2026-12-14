@@ -1,0 +1,13 @@
+services:
+  campo:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    ports:
+      - "3000:3000"
+    volumes:
+      - ./data:/data
+    environment:
+      - PORT=3000
+      - CAMPO_STATIC_DIR=/app/static
+      - CAMPO_DATA_DIR=/data

@@ -1,3 +1,4 @@
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -11,6 +12,7 @@ use juiz_core::anyhow::{anyhow, Result};
 use juiz_core::prelude::{jvalue, JuizObject, System};
 use serde::Serialize;
 use tokio::sync::{mpsc, oneshot};
+use tower_http::services::{ServeDir, ServeFile};
 
 pub fn server_name() -> &'static str {
     "campo_server"
@@ -112,15 +114,28 @@ struct PoseFrame {
 }
 
 pub fn create_app() -> Result<Router> {
+    let static_dir = std::env::var_os("CAMPO_STATIC_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    create_app_with_static_dir(static_dir)
+}
+
+pub fn create_app_with_static_dir(static_dir: Option<PathBuf>) -> Result<Router> {
     let system = SystemHandle::spawn()?;
     let state = AppState {
         system: Arc::new(system),
     };
 
-    let router = Router::new()
+    let mut router = Router::new()
         .route("/health", get(health_handler))
         .route("/ws", get(ws_handler))
         .with_state(state);
+
+    if let Some(dir) = static_dir {
+        let index_file = dir.join("index.html");
+        let serve_dir = ServeDir::new(dir).fallback(ServeFile::new(index_file));
+        router = router.fallback_service(serve_dir);
+    }
 
     Ok(router)
 }
