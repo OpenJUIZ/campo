@@ -1,0 +1,29 @@
+mod path;
+mod storage;
+
+use thiserror::Error;
+
+pub use crate::path::{resolve_mesh_url, sanitize_relative_mesh_path, validate_model_id};
+pub use crate::storage::{InitialPose, MeshFile, ModelMetadata, ModelStorage, NewModel};
+
+/// Error type for model storage and mesh path resolution.
+#[derive(Debug, Error)]
+pub enum ModelStorageError {
+    #[error("invalid model id: {0}")]
+    InvalidModelId(String),
+
+    #[error("invalid model name: {0}")]
+    InvalidModelName(String),
+
+    #[error("invalid mesh path or URI: {0}")]
+    InvalidPath(String),
+
+    #[error("model or file not found: {0}")]
+    NotFound(String),
+
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+
+    #[error("JSON serialization/deserialization error: {0}")]
+    Json(#[from] serde_json::Error),
+}
