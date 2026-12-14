@@ -1,3 +1,5 @@
+mod models_api;
+
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -11,6 +13,7 @@ use juiz_app as _;
 use juiz_core::anyhow::{anyhow, Result};
 use juiz_core::prelude::{jvalue, JuizObject, System};
 use serde::Serialize;
+use sim_urdf::ModelStorage;
 use tokio::sync::{mpsc, oneshot};
 use tower_http::services::{ServeDir, ServeFile};
 
@@ -91,6 +94,7 @@ impl SystemHandle {
 #[derive(Clone)]
 pub struct AppState {
     system: Arc<SystemHandle>,
+    model_storage: Arc<ModelStorage>,
 }
 
 #[derive(Serialize)]
@@ -113,25 +117,59 @@ struct PoseFrame {
     objects: Vec<ObjectPose>,
 }
 
+#[derive(Debug, Clone)]
+pub struct AppConfig {
+    pub static_dir: Option<PathBuf>,
+    pub data_dir: PathBuf,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            static_dir: None,
+            data_dir: PathBuf::from("data"),
+        }
+    }
+}
+
+fn data_dir_from_env() -> PathBuf {
+    std::env::var_os("CAMPO_DATA_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("data"))
+}
+
 pub fn create_app() -> Result<Router> {
     let static_dir = std::env::var_os("CAMPO_STATIC_DIR")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);
-    create_app_with_static_dir(static_dir)
+    create_app_with_config(AppConfig {
+        static_dir,
+        data_dir: data_dir_from_env(),
+    })
 }
 
 pub fn create_app_with_static_dir(static_dir: Option<PathBuf>) -> Result<Router> {
+    create_app_with_config(AppConfig {
+        static_dir,
+        data_dir: data_dir_from_env(),
+    })
+}
+
+pub fn create_app_with_config(config: AppConfig) -> Result<Router> {
     let system = SystemHandle::spawn()?;
     let state = AppState {
         system: Arc::new(system),
+        model_storage: Arc::new(ModelStorage::new(config.data_dir)),
     };
 
     let mut router = Router::new()
         .route("/health", get(health_handler))
         .route("/ws", get(ws_handler))
+        .merge(models_api::router())
         .with_state(state);
 
-    if let Some(dir) = static_dir {
+    if let Some(dir) = config.static_dir {
         let index_file = dir.join("index.html");
         let serve_dir = ServeDir::new(dir).fallback(ServeFile::new(index_file));
         router = router.fallback_service(serve_dir);

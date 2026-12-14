@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/campo_server",
+    "crates/sim_urdf",
 ]
 
 [workspace.package]

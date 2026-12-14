@@ -10,6 +10,7 @@ juiz_app = { git = "https://github.com/OpenJUIZ/juiz.git", default-features = fa
 juiz_core = { git = "https://github.com/OpenJUIZ/juiz.git", default-features = false }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+sim_urdf = { path = "../sim_urdf" }
 tokio = { version = "1.40", features = ["full"] }
 tower-http = { version = "0.6", features = ["fs"] }
 
