@@ -294,6 +294,7 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "sim_physics",
  "sim_urdf",
  "tokio",
  "tokio-tungstenite",

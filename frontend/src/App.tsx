@@ -6,11 +6,22 @@ import {
   listModels,
   uploadModel,
 } from './api/modelsApi';
+import {
+  type SimState,
+  getSimulationState,
+  loadSimulation,
+  pauseSimulation,
+  playSimulation,
+  resetSimulation,
+  stepSimulation,
+  unloadSimulation,
+} from './api/simApi';
 import { ConnectionStatusBadge } from './components/ConnectionStatusBadge';
 import { ModelPanel } from './components/ModelPanel';
 import { SceneCanvas } from './components/SceneCanvas';
+import { SimulationControls } from './components/SimulationControls';
 import type { ModelMetadata, ModelStructure } from './types/model';
-import type { ConnectionStatus, PoseFrame } from './types/pose';
+import type { ConnectionStatus, PoseFrame, SimStatus } from './types/pose';
 import { createPoseWebSocketClient, getDefaultWsUrl } from './ws/poseClient';
 
 function toErrorMessage(err: unknown, fallback: string): string {
@@ -18,6 +29,18 @@ function toErrorMessage(err: unknown, fallback: string): string {
     return err.message;
   }
   return fallback;
+}
+
+function isValidSimState(value: unknown): value is SimState {
+  if (typeof value !== 'object' || value === null) {
+    return false;
+  }
+  const candidate = value as Record<string, unknown>;
+  return (
+    (candidate.status === 'paused' || candidate.status === 'running') &&
+    typeof candidate.sim_time === 'number' &&
+    Number.isFinite(candidate.sim_time)
+  );
 }
 
 function App() {
@@ -32,13 +55,36 @@ function App() {
   const [deletingModelId, setDeletingModelId] = useState<string | null>(null);
   const [modelError, setModelError] = useState<string | null>(null);
 
+  const [simStatus, setSimStatus] = useState<SimStatus>('paused');
+  const [simTime, setSimTime] = useState(0);
+  const [simModelId, setSimModelId] = useState<string | null>(null);
+  const [isSimBusy, setIsSimBusy] = useState(false);
+  const [simError, setSimError] = useState<string | null>(null);
+
   const structureRequestSeqRef = useRef(0);
+
+  const applySimState = useCallback((state: SimState) => {
+    setSimStatus(state.status);
+    setSimTime(state.sim_time);
+    setSimModelId(state.model_id);
+  }, []);
 
   useEffect(() => {
     const client = createPoseWebSocketClient({
       url: getDefaultWsUrl(),
       onStatusChange: setStatus,
-      onFrame: setLatestFrame,
+      onFrame: (frame) => {
+        setLatestFrame(frame);
+        if (frame.status !== undefined) {
+          setSimStatus(frame.status);
+        }
+        if (frame.sim_time !== undefined) {
+          setSimTime(frame.sim_time);
+        }
+        if (frame.model_id !== undefined) {
+          setSimModelId(frame.model_id);
+        }
+      },
     });
     return () => client.dispose();
   }, []);
@@ -58,7 +104,7 @@ function App() {
 
   useEffect(() => {
     let active = true;
-    const loadInitialModels = async () => {
+    const loadInitialData = async () => {
       setIsLoadingList(true);
       try {
         const items = await listModels();
@@ -75,36 +121,87 @@ function App() {
           setIsLoadingList(false);
         }
       }
+
+      try {
+        const state = await getSimulationState();
+        if (active && isValidSimState(state)) {
+          applySimState(state);
+          if (state.model_id && structureRequestSeqRef.current === 0) {
+            const initialModelId = state.model_id;
+            setSelectedModelId(initialModelId);
+            try {
+              const structure = await getModelStructure(initialModelId);
+              if (active && structureRequestSeqRef.current === 0) {
+                setSelectedStructure(structure);
+              }
+            } catch {
+              // Non-fatal: model may have been removed between requests.
+            }
+          }
+        }
+      } catch {
+        // Ignore initial sim state fetch errors if backend simulation API is unavailable.
+      }
     };
 
-    void loadInitialModels();
+    void loadInitialData();
     return () => {
       active = false;
     };
-  }, []);
+  }, [applySimState]);
 
-  const handleSelectModel = useCallback(async (modelId: string | null) => {
-    const requestSeq = ++structureRequestSeqRef.current;
-    setSelectedModelId(modelId);
-    setModelError(null);
+  const handleSelectModel = useCallback(
+    async (modelId: string | null) => {
+      const requestSeq = ++structureRequestSeqRef.current;
+      setSelectedModelId(modelId);
+      setModelError(null);
+      setSimError(null);
 
-    if (modelId === null) {
-      setSelectedStructure(null);
-      return;
-    }
-
-    try {
-      const structure = await getModelStructure(modelId);
-      if (structureRequestSeqRef.current === requestSeq) {
-        setSelectedStructure(structure);
-      }
-    } catch (err: unknown) {
-      if (structureRequestSeqRef.current === requestSeq) {
+      if (modelId === null) {
         setSelectedStructure(null);
-        setModelError(toErrorMessage(err, 'モデル構造の取得に失敗しました'));
+        try {
+          const state = await unloadSimulation();
+          if (structureRequestSeqRef.current === requestSeq && isValidSimState(state)) {
+            applySimState(state);
+          }
+        } catch {
+          // Non-fatal: viewer already returned to default mode.
+        }
+        return;
       }
-    }
-  }, []);
+
+      try {
+        const structure = await getModelStructure(modelId);
+        if (structureRequestSeqRef.current !== requestSeq) {
+          return;
+        }
+        setSelectedStructure(structure);
+      } catch (err: unknown) {
+        if (structureRequestSeqRef.current === requestSeq) {
+          setSelectedStructure(null);
+          setModelError(toErrorMessage(err, 'モデル構造の取得に失敗しました'));
+        }
+        return;
+      }
+
+      setIsSimBusy(true);
+      try {
+        const state = await loadSimulation({ model_id: modelId });
+        if (structureRequestSeqRef.current === requestSeq && isValidSimState(state)) {
+          applySimState(state);
+        }
+      } catch (err: unknown) {
+        if (structureRequestSeqRef.current === requestSeq) {
+          setSimError(toErrorMessage(err, '物理シミュレーションへのモデルロードに失敗しました'));
+        }
+      } finally {
+        if (structureRequestSeqRef.current === requestSeq) {
+          setIsSimBusy(false);
+        }
+      }
+    },
+    [applySimState],
+  );
 
   const handleUploadModel = useCallback(
     async (options: UploadModelOptions) => {
@@ -137,6 +234,9 @@ function App() {
           structureRequestSeqRef.current += 1;
           setSelectedModelId(null);
           setSelectedStructure(null);
+          setSimModelId(null);
+          setSimStatus('paused');
+          setSimTime(0);
         }
       } catch (err: unknown) {
         setModelError(toErrorMessage(err, 'モデルの削除に失敗しました'));
@@ -146,6 +246,40 @@ function App() {
     },
     [selectedModelId],
   );
+
+  const runSimAction = useCallback(
+    async (action: () => Promise<SimState>, fallbackMessage: string) => {
+      setIsSimBusy(true);
+      setSimError(null);
+      try {
+        const nextState = await action();
+        if (isValidSimState(nextState)) {
+          applySimState(nextState);
+        }
+      } catch (err: unknown) {
+        setSimError(toErrorMessage(err, fallbackMessage));
+      } finally {
+        setIsSimBusy(false);
+      }
+    },
+    [applySimState],
+  );
+
+  const handlePlay = useCallback(() => {
+    void runSimAction(playSimulation, 'シミュレーションの再生に失敗しました');
+  }, [runSimAction]);
+
+  const handlePause = useCallback(() => {
+    void runSimAction(pauseSimulation, 'シミュレーションの一時停止に失敗しました');
+  }, [runSimAction]);
+
+  const handleStep = useCallback(() => {
+    void runSimAction(() => stepSimulation({ steps: 1 }), 'ステップ実行に失敗しました');
+  }, [runSimAction]);
+
+  const handleReset = useCallback(() => {
+    void runSimAction(resetSimulation, 'シミュレーションのリセットに失敗しました');
+  }, [runSimAction]);
 
   const objects = latestFrame?.objects ?? [];
   const primaryObject = objects[0];
@@ -183,6 +317,17 @@ function App() {
           <ConnectionStatusBadge status={status} />
         </div>
       </header>
+      <SimulationControls
+        status={simStatus}
+        simTime={simTime}
+        modelId={simModelId}
+        isBusy={isSimBusy}
+        errorMessage={simError}
+        onPlay={handlePlay}
+        onPause={handlePause}
+        onStep={handleStep}
+        onReset={handleReset}
+      />
       <div style={{ display: 'flex', gap: '0.75rem', flex: 1, minHeight: 0 }}>
         <ModelPanel
           models={models}
