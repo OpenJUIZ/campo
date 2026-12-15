@@ -297,9 +297,11 @@ async fn delete_model_handler(
     AxumPath(id): AxumPath<String>,
 ) -> Result<StatusCode, ApiError> {
     let storage = state.model_storage.clone();
-    tokio::task::spawn_blocking(move || storage.delete_model(&id))
+    let delete_id = id.clone();
+    tokio::task::spawn_blocking(move || storage.delete_model(&delete_id))
         .await
         .map_err(|e| ApiError::internal(format!("storage task failed: {e}")))??;
+    let _ = state.sim_manager.unload_if_loaded(&id).await;
     Ok(StatusCode::NO_CONTENT)
 }
 

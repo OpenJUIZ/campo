@@ -1,4 +1,6 @@
 mod models_api;
+mod sim_api;
+pub mod sim_manager;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -16,6 +18,8 @@ use serde::Serialize;
 use sim_urdf::ModelStorage;
 use tokio::sync::{mpsc, oneshot};
 use tower_http::services::{ServeDir, ServeFile};
+
+use crate::sim_manager::{SimJointState, SimManager, SimObjectPose, SimStatus};
 
 pub fn server_name() -> &'static str {
     "campo_server"
@@ -95,6 +99,7 @@ impl SystemHandle {
 pub struct AppState {
     system: Arc<SystemHandle>,
     model_storage: Arc<ModelStorage>,
+    sim_manager: Arc<SimManager>,
 }
 
 #[derive(Serialize)]
@@ -105,16 +110,13 @@ struct HealthResponse {
 }
 
 #[derive(Serialize)]
-struct ObjectPose {
-    id: String,
-    position: [f64; 3],
-    rotation: [f64; 4],
-}
-
-#[derive(Serialize)]
 struct PoseFrame {
     timestamp_ms: u64,
-    objects: Vec<ObjectPose>,
+    sim_time: f64,
+    status: SimStatus,
+    model_id: Option<String>,
+    objects: Vec<SimObjectPose>,
+    joints: Vec<SimJointState>,
 }
 
 #[derive(Debug, Clone)]
@@ -158,15 +160,18 @@ pub fn create_app_with_static_dir(static_dir: Option<PathBuf>) -> Result<Router>
 
 pub fn create_app_with_config(config: AppConfig) -> Result<Router> {
     let system = SystemHandle::spawn()?;
+    let sim_manager = SimManager::new().map_err(|e| anyhow!("failed to start sim manager: {e}"))?;
     let state = AppState {
         system: Arc::new(system),
         model_storage: Arc::new(ModelStorage::new(config.data_dir)),
+        sim_manager: Arc::new(sim_manager),
     };
 
     let mut router = Router::new()
         .route("/health", get(health_handler))
         .route("/ws", get(ws_handler))
         .merge(models_api::router())
+        .merge(sim_api::router())
         .with_state(state);
 
     if let Some(dir) = config.static_dir {
@@ -186,36 +191,58 @@ async fn health_handler(State(state): State<AppState>) -> Json<HealthResponse> {
     })
 }
 
-async fn ws_handler(ws: WebSocketUpgrade) -> impl IntoResponse {
-    ws.on_upgrade(handle_socket)
+async fn ws_handler(State(state): State<AppState>, ws: WebSocketUpgrade) -> impl IntoResponse {
+    let sim_rx = state.sim_manager.subscribe();
+    ws.on_upgrade(move |socket| handle_socket(socket, sim_rx))
 }
 
-async fn handle_socket(mut socket: WebSocket) {
-    // 50Hz (20ms interval), within the 30-60Hz target range
-    let mut ticker = tokio::time::interval(Duration::from_millis(20));
+async fn handle_socket(
+    mut socket: WebSocket,
+    sim_rx: tokio::sync::watch::Receiver<sim_manager::SimStateSnapshot>,
+) {
+    // 60Hz fixed broadcast interval (~16.667ms)
+    let mut ticker = tokio::time::interval(Duration::from_micros(16_667));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let start = Instant::now();
 
     loop {
         tokio::select! {
             _ = ticker.tick() => {
-                let t = start.elapsed().as_secs_f64();
                 let timestamp_ms = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .map(|d| d.as_millis() as u64)
                     .unwrap_or(0);
 
-                let half_angle = t * 0.5;
-                let frame = PoseFrame {
-                    timestamp_ms,
-                    objects: vec![ObjectPose {
-                        id: "dummy_box".to_string(),
-                        position: [
-                            0.5 * t.cos(),
-                            0.5 + 0.2 * (2.0 * t).sin(),
-                            0.5 * t.sin(),
-                        ],
-                        rotation: [0.0, half_angle.sin(), 0.0, half_angle.cos()],
-                    }],
+                let snapshot = sim_rx.borrow().clone();
+                let frame = if snapshot.model_id.is_some() {
+                    PoseFrame {
+                        timestamp_ms,
+                        sim_time: snapshot.sim_time,
+                        status: snapshot.status,
+                        model_id: snapshot.model_id,
+                        objects: snapshot.objects,
+                        joints: snapshot.joints,
+                    }
+                } else {
+                    // Preserve backward-compatible dummy box animation when no URDF model is loaded.
+                    let t = start.elapsed().as_secs_f64();
+                    let half_angle = t * 0.5;
+                    PoseFrame {
+                        timestamp_ms,
+                        sim_time: snapshot.sim_time,
+                        status: snapshot.status,
+                        model_id: None,
+                        objects: vec![SimObjectPose {
+                            id: "dummy_box".to_string(),
+                            position: [
+                                0.5 * t.cos(),
+                                0.5 + 0.2 * (2.0 * t).sin(),
+                                0.5 * t.sin(),
+                            ],
+                            rotation: [0.0, half_angle.sin(), 0.0, half_angle.cos()],
+                        }],
+                        joints: Vec::new(),
+                    }
                 };
 
                 let payload = match serde_json::to_string(&frame) {

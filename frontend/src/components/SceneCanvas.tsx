@@ -1,7 +1,7 @@
 import { useEffect, useRef } from 'react';
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
-import { applyObjectPose } from '../scene/poseTransform';
+import { applyObjectPose, applyUrdfLinkPoses } from '../scene/poseTransform';
 import { type BuiltUrdfModel, buildUrdfModel } from '../scene/urdfBuilder';
 import type { ModelStructure } from '../types/model';
 import type { ObjectPose } from '../types/pose';
@@ -109,14 +109,19 @@ export function SceneCanvas({
 
     let animationFrameId = 0;
     const renderLoop = () => {
-      for (const pose of objectsRef.current) {
-        let mesh = meshById.get(pose.id);
-        if (!mesh) {
-          mesh = new THREE.Mesh(boxGeometry, boxMaterial);
-          meshById.set(pose.id, mesh);
-          dummyGroup.add(mesh);
+      const activeModel = activeModelRef.current;
+      if (activeModel) {
+        applyUrdfLinkPoses(activeModel, objectsRef.current);
+      } else {
+        for (const pose of objectsRef.current) {
+          let mesh = meshById.get(pose.id);
+          if (!mesh) {
+            mesh = new THREE.Mesh(boxGeometry, boxMaterial);
+            meshById.set(pose.id, mesh);
+            dummyGroup.add(mesh);
+          }
+          applyObjectPose(mesh, pose);
         }
-        applyObjectPose(mesh, pose);
       }
 
       controls.update();

@@ -136,4 +136,178 @@ describe('App', () => {
     fireEvent.click(screen.getByRole('button', { name: /デフォルト表示/ }));
     expect(screen.getByTestId('scene-canvas')).toHaveAttribute('data-active-model', '');
   });
+
+  it('loads selected model into physics simulation and wires Play / Pause / Step / Reset buttons', async () => {
+    const simCalls: string[] = [];
+    const fetchMock = vi.fn((input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const method = init?.method ?? 'GET';
+      if (url === '/api/models') {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify([
+              { id: 'demo-bot', name: 'Demo Bot', created_at: '2026-12-14T00:00:00Z' },
+            ]),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          ),
+        );
+      }
+      if (url === '/api/models/demo-bot/structure') {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              name: 'demo_bot_robot',
+              links: [{ name: 'base_link', visuals: [], collisions: [] }],
+              joints: [],
+              materials: [],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          ),
+        );
+      }
+      if (url === '/api/sim/state') {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              status: 'paused',
+              sim_time: 0,
+              dt: 1 / 60,
+              model_id: null,
+              objects: [],
+              joints: [],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          ),
+        );
+      }
+      if (url === '/api/sim/load' && method === 'POST') {
+        simCalls.push('load');
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              status: 'paused',
+              sim_time: 0,
+              dt: 1 / 60,
+              model_id: 'demo-bot',
+              objects: [{ id: 'base_link', position: [0, 0, 0], rotation: [0, 0, 0, 1] }],
+              joints: [],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          ),
+        );
+      }
+      if (url === '/api/sim/play' && method === 'POST') {
+        simCalls.push('play');
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              status: 'running',
+              sim_time: 0.1,
+              dt: 1 / 60,
+              model_id: 'demo-bot',
+              objects: [{ id: 'base_link', position: [0, 0, 0], rotation: [0, 0, 0, 1] }],
+              joints: [],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          ),
+        );
+      }
+      if (url === '/api/sim/pause' && method === 'POST') {
+        simCalls.push('pause');
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              status: 'paused',
+              sim_time: 0.2,
+              dt: 1 / 60,
+              model_id: 'demo-bot',
+              objects: [{ id: 'base_link', position: [0, 0, 0], rotation: [0, 0, 0, 1] }],
+              joints: [],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          ),
+        );
+      }
+      if (url === '/api/sim/step' && method === 'POST') {
+        simCalls.push('step');
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              status: 'paused',
+              sim_time: 0.25,
+              dt: 1 / 60,
+              model_id: 'demo-bot',
+              objects: [{ id: 'base_link', position: [0, 0, 0], rotation: [0, 0, 0, 1] }],
+              joints: [],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          ),
+        );
+      }
+      if (url === '/api/sim/reset' && method === 'POST') {
+        simCalls.push('reset');
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              status: 'paused',
+              sim_time: 0,
+              dt: 1 / 60,
+              model_id: 'demo-bot',
+              objects: [{ id: 'base_link', position: [0, 0, 0], rotation: [0, 0, 0, 1] }],
+              joints: [],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          ),
+        );
+      }
+      return Promise.resolve(new Response('Not Found', { status: 404 }));
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    render(<App />);
+
+    const modelBtn = await screen.findByRole('button', { name: /Demo Bot.*demo-bot/ });
+    fireEvent.click(modelBtn);
+
+    await waitFor(() => {
+      expect(simCalls).toContain('load');
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Play' }));
+    await waitFor(() => {
+      expect(screen.getByTestId('sim-status')).toHaveTextContent('Running');
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Pause' }));
+    await waitFor(() => {
+      expect(screen.getByTestId('sim-status')).toHaveTextContent('Paused');
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Step' }));
+    await waitFor(() => {
+      expect(screen.getByTestId('sim-time')).toHaveTextContent('0.25s');
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Reset' }));
+    await waitFor(() => {
+      expect(screen.getByTestId('sim-time')).toHaveTextContent('0.00s');
+    });
+
+    // WS frame updates sim_time live
+    act(() => {
+      StubWebSocket.latest?.onmessage?.({
+        data: JSON.stringify({
+          timestamp_ms: 2000,
+          sim_time: 3.5,
+          status: 'running',
+          model_id: 'demo-bot',
+          objects: [{ id: 'base_link', position: [0, 0, 0], rotation: [0, 0, 0, 1] }],
+          joints: [],
+        }),
+      } as MessageEvent);
+    });
+    expect(screen.getByTestId('sim-time')).toHaveTextContent('3.50s');
+    expect(screen.getByTestId('sim-status')).toHaveTextContent('Running');
+    expect(simCalls).toEqual(['load', 'play', 'pause', 'step', 'reset']);
+  });
 });
