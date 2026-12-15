@@ -608,3 +608,74 @@ fn urdf_floating_base_robot_drops_onto_ground_plane() {
     );
     assert!(chassis_pose.linear_velocity[2].abs() < 0.05);
 }
+
+#[cfg(feature = "physics-rapier")]
+#[test]
+fn urdf_limit_effort_clamps_torque_and_pd_motor_commands() {
+    use sim_physics::RapierPhysicsEngine;
+
+    let urdf_xml = r#"<?xml version="1.0"?>
+<robot name="limited_arm">
+  <link name="base_link">
+    <inertial>
+      <mass value="1.0"/>
+      <inertia ixx="0.01" ixy="0" ixz="0" iyy="0.01" iyz="0" izz="0.01"/>
+    </inertial>
+  </link>
+  <link name="arm_link">
+    <inertial>
+      <origin xyz="0.5 0 0" rpy="0 0 0"/>
+      <mass value="1.0"/>
+      <inertia ixx="0.02" ixy="0" ixz="0" iyy="0.02" iyz="0" izz="0.02"/>
+    </inertial>
+  </link>
+  <joint name="limited_shoulder" type="revolute">
+    <parent link="base_link"/>
+    <child link="arm_link"/>
+    <origin xyz="0 0 2.0" rpy="0 0 0"/>
+    <axis xyz="0 -1 0"/>
+    <limit lower="-1.57" upper="1.57" effort="1.5" velocity="5.0"/>
+  </joint>
+</robot>
+"#;
+
+    let model = parse_urdf(urdf_xml, "limited-arm").unwrap();
+    let mut engine = RapierPhysicsEngine::new();
+    let loaded = load_urdf_into_engine(
+        &mut engine,
+        &model,
+        &UrdfLoadOptions::default().with_fix_base(true),
+    )
+    .unwrap();
+    let joint = loaded.joint_handle("limited_shoulder").unwrap();
+
+    // Direct torque exceeding URDF effort=1.5 is clamped
+    engine
+        .set_joint_target(joint, JointTarget::Torque { effort: 12.0 })
+        .unwrap();
+    engine.step(1.0 / 240.0).unwrap();
+    let torque_state = engine.get_joint_state(joint).unwrap();
+    assert!((torque_state.effort - 1.5).abs() < 1e-9);
+
+    // PD position without explicit max_force is also clamped to URDF effort=1.5
+    engine
+        .set_joint_target(
+            joint,
+            JointTarget::Position {
+                target: 0.0,
+                stiffness: 400.0,
+                damping: 30.0,
+                max_force: None,
+            },
+        )
+        .unwrap();
+    for _ in 0..120 {
+        engine.step(1.0 / 240.0).unwrap();
+    }
+    let pd_state = engine.get_joint_state(joint).unwrap();
+    assert!(
+        pd_state.effort.abs() <= 1.65,
+        "PD motor effort should be clamped by URDF limit effort=1.5, got {:.3}",
+        pd_state.effort
+    );
+}

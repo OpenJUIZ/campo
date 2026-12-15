@@ -7,21 +7,28 @@ import {
   uploadModel,
 } from './api/modelsApi';
 import {
+  type JointTarget,
+  type NamedJointTarget,
   type SimState,
+  getSimulationJoints,
   getSimulationState,
   loadSimulation,
   pauseSimulation,
   playSimulation,
   resetSimulation,
+  setJointTarget,
+  setJointTargets,
   stepSimulation,
   unloadSimulation,
 } from './api/simApi';
 import { ConnectionStatusBadge } from './components/ConnectionStatusBadge';
+import { JointControlPanel } from './components/JointControlPanel';
+import { clampToRange, getActuatedJoints, getJointSliderRange } from './components/jointUtils';
 import { ModelPanel } from './components/ModelPanel';
 import { SceneCanvas } from './components/SceneCanvas';
 import { SimulationControls } from './components/SimulationControls';
 import type { ModelMetadata, ModelStructure } from './types/model';
-import type { ConnectionStatus, PoseFrame, SimStatus } from './types/pose';
+import type { ConnectionStatus, JointState, PoseFrame, SimStatus } from './types/pose';
 import { createPoseWebSocketClient, getDefaultWsUrl } from './ws/poseClient';
 
 function toErrorMessage(err: unknown, fallback: string): string {
@@ -58,6 +65,9 @@ function App() {
   const [simStatus, setSimStatus] = useState<SimStatus>('paused');
   const [simTime, setSimTime] = useState(0);
   const [simModelId, setSimModelId] = useState<string | null>(null);
+  const [simJoints, setSimJoints] = useState<JointState[]>([]);
+  const [jointTargets, setJointTargetsState] = useState<Record<string, JointTarget>>({});
+  const [jointError, setJointError] = useState<string | null>(null);
   const [isSimBusy, setIsSimBusy] = useState(false);
   const [simError, setSimError] = useState<string | null>(null);
 
@@ -67,6 +77,9 @@ function App() {
     setSimStatus(state.status);
     setSimTime(state.sim_time);
     setSimModelId(state.model_id);
+    if (Array.isArray(state.joints)) {
+      setSimJoints(state.joints);
+    }
   }, []);
 
   useEffect(() => {
@@ -83,6 +96,9 @@ function App() {
         }
         if (frame.model_id !== undefined) {
           setSimModelId(frame.model_id);
+        }
+        if (frame.joints !== undefined) {
+          setSimJoints(frame.joints);
         }
       },
     });
@@ -137,6 +153,18 @@ function App() {
             } catch {
               // Non-fatal: model may have been removed between requests.
             }
+            try {
+              const jointsSnapshot = await getSimulationJoints();
+              if (active && structureRequestSeqRef.current === 0 && Array.isArray(jointsSnapshot.joints)) {
+                const restoredTargets: Record<string, JointTarget> = {};
+                for (const joint of jointsSnapshot.joints) {
+                  restoredTargets[joint.name] = joint.target;
+                }
+                setJointTargetsState(restoredTargets);
+              }
+            } catch {
+              // Non-fatal: joint target restoration is best-effort.
+            }
           }
         }
       } catch {
@@ -156,9 +184,12 @@ function App() {
       setSelectedModelId(modelId);
       setModelError(null);
       setSimError(null);
+      setJointError(null);
+      setJointTargetsState({});
 
       if (modelId === null) {
         setSelectedStructure(null);
+        setSimJoints([]);
         try {
           const state = await unloadSimulation();
           if (structureRequestSeqRef.current === requestSeq && isValidSimState(state)) {
@@ -237,6 +268,9 @@ function App() {
           setSimModelId(null);
           setSimStatus('paused');
           setSimTime(0);
+          setSimJoints([]);
+          setJointTargetsState({});
+          setJointError(null);
         }
       } catch (err: unknown) {
         setModelError(toErrorMessage(err, 'モデルの削除に失敗しました'));
@@ -256,8 +290,10 @@ function App() {
         if (isValidSimState(nextState)) {
           applySimState(nextState);
         }
+        return true;
       } catch (err: unknown) {
         setSimError(toErrorMessage(err, fallbackMessage));
+        return false;
       } finally {
         setIsSimBusy(false);
       }
@@ -278,8 +314,100 @@ function App() {
   }, [runSimAction]);
 
   const handleReset = useCallback(() => {
-    void runSimAction(resetSimulation, 'シミュレーションのリセットに失敗しました');
+    void (async () => {
+      const succeeded = await runSimAction(
+        resetSimulation,
+        'シミュレーションのリセットに失敗しました',
+      );
+      if (succeeded) {
+        setJointTargetsState({});
+        setJointError(null);
+      }
+    })();
   }, [runSimAction]);
+
+  const handleSetJointTarget = useCallback(
+    (jointName: string, target: JointTarget) => {
+      setJointError(null);
+      setJointTargetsState((prev) => ({
+        ...prev,
+        [jointName]: target,
+      }));
+      void (async () => {
+        try {
+          const nextState = await setJointTarget(jointName, target);
+          if (isValidSimState(nextState)) {
+            applySimState(nextState);
+          }
+        } catch (err: unknown) {
+          setJointError(toErrorMessage(err, `関節 ${jointName} の目標指令に失敗しました`));
+        }
+      })();
+    },
+    [applySimState],
+  );
+
+  const handleZeroAllJoints = useCallback(() => {
+    const actuated = getActuatedJoints(selectedStructure);
+    if (actuated.length === 0) {
+      return;
+    }
+    const batch = actuated.map((joint) => {
+      const range = getJointSliderRange(joint);
+      return {
+        name: joint.name,
+        mode: 'position' as const,
+        target: clampToRange(0, range.min, range.max),
+      };
+    });
+    setJointError(null);
+    setJointTargetsState((prev) => {
+      const next = { ...prev };
+      for (const entry of batch) {
+        next[entry.name] = { mode: 'position', target: entry.target };
+      }
+      return next;
+    });
+    void (async () => {
+      try {
+        const nextState = await setJointTargets(batch);
+        if (isValidSimState(nextState)) {
+          applySimState(nextState);
+        }
+      } catch (err: unknown) {
+        setJointError(toErrorMessage(err, '全関節のゼロリセットに失敗しました'));
+      }
+    })();
+  }, [applySimState, selectedStructure]);
+
+  const handleFreeAllJoints = useCallback(() => {
+    const actuated = getActuatedJoints(selectedStructure);
+    if (actuated.length === 0) {
+      return;
+    }
+    const batch: NamedJointTarget[] = actuated.map((joint) => ({
+      name: joint.name,
+      mode: 'free',
+    }));
+    setJointError(null);
+    setJointTargetsState((prev) => {
+      const next = { ...prev };
+      for (const entry of batch) {
+        next[entry.name] = { mode: 'free' };
+      }
+      return next;
+    });
+    void (async () => {
+      try {
+        const nextState = await setJointTargets(batch);
+        if (isValidSimState(nextState)) {
+          applySimState(nextState);
+        }
+      } catch (err: unknown) {
+        setJointError(toErrorMessage(err, '全関節の脱力に失敗しました'));
+      }
+    })();
+  }, [applySimState, selectedStructure]);
 
   const objects = latestFrame?.objects ?? [];
   const primaryObject = objects[0];
@@ -348,6 +476,16 @@ function App() {
             onModelLoadError={setModelError}
           />
         </div>
+        <JointControlPanel
+          modelStructure={selectedStructure}
+          jointStates={simJoints}
+          jointTargets={jointTargets}
+          isDisabled={isSimBusy || simModelId === null}
+          errorMessage={jointError}
+          onSetJointTarget={handleSetJointTarget}
+          onZeroAll={handleZeroAllJoints}
+          onFreeAll={handleFreeAllJoints}
+        />
       </div>
     </main>
   );

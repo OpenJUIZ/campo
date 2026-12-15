@@ -1,11 +1,14 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   SimApiError,
+  getSimulationJoints,
   getSimulationState,
   loadSimulation,
   pauseSimulation,
   playSimulation,
   resetSimulation,
+  setJointTarget,
+  setJointTargets,
   stepSimulation,
   unloadSimulation,
 } from './simApi';
@@ -88,6 +91,69 @@ describe('simApi', () => {
         body: JSON.stringify({ steps: 5, dt: 0.01 }),
       },
     ]);
+  });
+
+  it('calls GET /api/sim/joints, PUT /api/sim/joints/:name/target, and POST /api/sim/joints/targets', async () => {
+    const sampleJoints = {
+      model_id: 'pendulum',
+      sim_time: 0.5,
+      joints: [
+        {
+          name: 'shoulder/joint',
+          joint_type: 'revolute',
+          actuated: true,
+          limit: { lower: -1.5, upper: 1.5, max_effort: 10 },
+          position: 0.25,
+          velocity: 0.1,
+          effort: 1.2,
+          target: { mode: 'position', target: 0.5, stiffness: 100, damping: 10 },
+        },
+      ],
+    };
+
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(jsonResponse(sampleJoints))
+      .mockResolvedValueOnce(jsonResponse(sampleState))
+      .mockResolvedValueOnce(jsonResponse(sampleState));
+    vi.stubGlobal('fetch', fetchMock);
+
+    const joints = await getSimulationJoints('http://localhost:3000/');
+    expect(joints).toEqual(sampleJoints);
+    expect(fetchMock).toHaveBeenNthCalledWith(1, 'http://localhost:3000/api/sim/joints', {
+      method: 'GET',
+    });
+
+    const singleState = await setJointTarget('shoulder/joint', {
+      mode: 'position',
+      target: 0.5,
+    });
+    expect(singleState).toEqual(sampleState);
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      2,
+      '/api/sim/joints/shoulder%2Fjoint/target',
+      {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mode: 'position', target: 0.5 }),
+      },
+    );
+
+    const batchState = await setJointTargets([
+      { name: 'j1', mode: 'position', target: 0.0 },
+      { name: 'j2', mode: 'free' },
+    ]);
+    expect(batchState).toEqual(sampleState);
+    expect(fetchMock).toHaveBeenNthCalledWith(3, '/api/sim/joints/targets', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        targets: [
+          { name: 'j1', mode: 'position', target: 0.0 },
+          { name: 'j2', mode: 'free' },
+        ],
+      }),
+    });
   });
 
   it('throws SimApiError with server message on non-2xx response', async () => {

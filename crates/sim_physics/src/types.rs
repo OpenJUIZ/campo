@@ -445,6 +445,13 @@ pub enum JointType {
     Floating,
 }
 
+impl JointType {
+    /// Returns `true` for 1-DoF joints that support motor/effort actuation.
+    pub const fn is_actuated(self) -> bool {
+        matches!(self, Self::Revolute | Self::Continuous | Self::Prismatic)
+    }
+}
+
 /// Motion and effort limits for a 1-DoF joint.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct JointLimit {

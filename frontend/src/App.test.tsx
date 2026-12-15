@@ -310,4 +310,151 @@ describe('App', () => {
     expect(screen.getByTestId('sim-status')).toHaveTextContent('Running');
     expect(simCalls).toEqual(['load', 'play', 'pause', 'step', 'reset']);
   });
+
+  it('integrates JointControlPanel with REST joint target APIs, WS joint telemetry, and Reset', async () => {
+    const apiRequests: Array<{ url: string; method: string; body?: unknown }> = [];
+    const fetchMock = vi.fn((input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const method = init?.method ?? 'GET';
+      const parsedBody = typeof init?.body === 'string' ? JSON.parse(init.body) : undefined;
+      apiRequests.push({ url, method, body: parsedBody });
+
+      if (url === '/api/models') {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify([
+              { id: 'arm-bot', name: 'Arm Bot', created_at: '2026-12-15T00:00:00Z' },
+            ]),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          ),
+        );
+      }
+      if (url === '/api/models/arm-bot/structure') {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              name: 'arm_bot_robot',
+              links: [
+                { name: 'base_link', visuals: [], collisions: [] },
+                { name: 'arm_link', visuals: [], collisions: [] },
+              ],
+              joints: [
+                {
+                  name: 'shoulder_joint',
+                  joint_type: 'revolute',
+                  parent: 'base_link',
+                  child: 'arm_link',
+                  origin: { xyz: [0, 0, 0.5], rpy: [0, 0, 0] },
+                  axis: [0, 0, 1],
+                  limit: { lower: -1.57, upper: 1.57, effort: 20, velocity: 5 },
+                },
+              ],
+              materials: [],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          ),
+        );
+      }
+      if (url === '/api/sim/state') {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              status: 'paused',
+              sim_time: 0,
+              dt: 1 / 60,
+              model_id: null,
+              objects: [],
+              joints: [],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          ),
+        );
+      }
+      if (
+        url === '/api/sim/load' ||
+        url === '/api/sim/reset' ||
+        url === '/api/sim/joints/shoulder_joint/target' ||
+        url === '/api/sim/joints/targets'
+      ) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              status: 'paused',
+              sim_time: 0,
+              dt: 1 / 60,
+              model_id: 'arm-bot',
+              objects: [],
+              joints: [{ name: 'shoulder_joint', position: 0, velocity: 0, effort: 0 }],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          ),
+        );
+      }
+      return Promise.resolve(new Response('Not Found', { status: 404 }));
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    render(<App />);
+
+    const modelBtn = await screen.findByRole('button', { name: /Arm Bot.*arm-bot/ });
+    fireEvent.click(modelBtn);
+
+    const slider = (await screen.findByTestId(
+      'joint-slider-shoulder_joint',
+    )) as HTMLInputElement;
+
+    // Move slider -> calls PUT /api/sim/joints/shoulder_joint/target
+    fireEvent.change(slider, { target: { value: '0.75' } });
+    await waitFor(() => {
+      expect(apiRequests).toContainEqual({
+        url: '/api/sim/joints/shoulder_joint/target',
+        method: 'PUT',
+        body: { mode: 'position', target: 0.75 },
+      });
+    });
+    expect(slider.value).toBe('0.75');
+
+    // WS frame updates live joint telemetry
+    act(() => {
+      StubWebSocket.latest?.onmessage?.({
+        data: JSON.stringify({
+          timestamp_ms: 3000,
+          sim_time: 0.5,
+          status: 'running',
+          model_id: 'arm-bot',
+          objects: [],
+          joints: [{ name: 'shoulder_joint', position: 0.712, velocity: 0.04, effort: 1.25 }],
+        }),
+      } as MessageEvent);
+    });
+    expect(screen.getByTestId('joint-state-shoulder_joint')).toHaveTextContent('0.712 rad');
+
+    // Zero all -> calls POST /api/sim/joints/targets with target 0
+    fireEvent.click(screen.getByRole('button', { name: 'ゼロリセット' }));
+    await waitFor(() => {
+      expect(apiRequests).toContainEqual({
+        url: '/api/sim/joints/targets',
+        method: 'POST',
+        body: { targets: [{ name: 'shoulder_joint', mode: 'position', target: 0 }] },
+      });
+    });
+
+    // Free all -> calls POST /api/sim/joints/targets with mode free
+    fireEvent.click(screen.getByRole('button', { name: '全関節脱力' }));
+    await waitFor(() => {
+      expect(apiRequests).toContainEqual({
+        url: '/api/sim/joints/targets',
+        method: 'POST',
+        body: { targets: [{ name: 'shoulder_joint', mode: 'free' }] },
+      });
+    });
+
+    // Move slider again and hit Reset -> slider target resets back to 0 (free)
+    fireEvent.change(slider, { target: { value: '1.1' } });
+    expect(slider.value).toBe('1.1');
+    fireEvent.click(screen.getByRole('button', { name: 'Reset' }));
+    await waitFor(() => {
+      expect(slider.value).toBe('0');
+    });
+  });
 });
