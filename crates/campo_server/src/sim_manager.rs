@@ -1,12 +1,13 @@
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use sim_physics::{
-    load_urdf_into_engine, validate_dt, JointTarget, LoadedUrdfModel, PhysicsEngine, PhysicsError,
-    Pose, RapierPhysicsEngine, UrdfLoadOptions,
+    load_urdf_into_engine, validate_dt, JointLimit, JointTarget, JointType, LoadedUrdfModel,
+    PhysicsEngine, PhysicsError, Pose, RapierPhysicsEngine, UrdfLoadOptions,
 };
-use sim_urdf::ModelStructure;
+use sim_urdf::{JointTypeInfo, ModelStructure};
 use tokio::sync::{oneshot, watch};
 
 /// Default fixed simulation timestep (60 Hz).
@@ -41,6 +42,28 @@ pub struct SimJointState {
     pub position: f64,
     pub velocity: f64,
     pub effort: f64,
+}
+
+/// Detailed joint metadata, kinematic/dynamic state, and active actuator target.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SimJointInfo {
+    pub name: String,
+    pub joint_type: JointType,
+    pub actuated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<JointLimit>,
+    pub position: f64,
+    pub velocity: f64,
+    pub effort: f64,
+    pub target: JointTarget,
+}
+
+/// Snapshot of all joints in the currently loaded simulation model.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SimJointsSnapshot {
+    pub model_id: Option<String>,
+    pub sim_time: f64,
+    pub joints: Vec<SimJointInfo>,
 }
 
 /// Point-in-time snapshot of the simulation world and control status.
@@ -121,18 +144,98 @@ impl From<PhysicsError> for SimError {
     }
 }
 
+#[derive(Debug, Clone)]
+struct JointMeta {
+    name: String,
+    joint_type: JointType,
+    limit: Option<JointLimit>,
+}
+
 struct LoadedModelState {
     model_id: String,
     structure: ModelStructure,
     options: UrdfLoadOptions,
     loaded: LoadedUrdfModel,
+    joint_meta: Vec<JointMeta>,
+    joint_targets: BTreeMap<String, JointTarget>,
+}
+
+impl LoadedModelState {
+    fn new(
+        model_id: String,
+        structure: ModelStructure,
+        options: UrdfLoadOptions,
+        loaded: LoadedUrdfModel,
+    ) -> Self {
+        let joint_meta = build_joint_meta(&structure);
+        let joint_targets = default_joint_targets(&joint_meta);
+        Self {
+            model_id,
+            structure,
+            options,
+            loaded,
+            joint_meta,
+            joint_targets,
+        }
+    }
+
+    fn reset_targets(&mut self) {
+        self.joint_targets = default_joint_targets(&self.joint_meta);
+    }
+
+    fn joint_meta_by_name(&self, name: &str) -> Option<&JointMeta> {
+        self.joint_meta.iter().find(|meta| meta.name == name)
+    }
+}
+
+fn build_joint_meta(structure: &ModelStructure) -> Vec<JointMeta> {
+    structure
+        .joints
+        .iter()
+        .filter_map(|joint| {
+            let joint_type = match joint.joint_type {
+                JointTypeInfo::Revolute => JointType::Revolute,
+                JointTypeInfo::Continuous => JointType::Continuous,
+                JointTypeInfo::Prismatic => JointType::Prismatic,
+                JointTypeInfo::Fixed => JointType::Fixed,
+                JointTypeInfo::Spherical => JointType::Spherical,
+                JointTypeInfo::Floating => JointType::Floating,
+                JointTypeInfo::Planar => return None,
+            };
+            let limit = joint.limit.as_ref().map(|lim| {
+                let (lower, upper) = if lim.lower <= lim.upper {
+                    (lim.lower, lim.upper)
+                } else {
+                    (lim.upper, lim.lower)
+                };
+                JointLimit {
+                    lower,
+                    upper,
+                    max_effort: (lim.effort > 0.0).then_some(lim.effort),
+                    max_velocity: (lim.velocity > 0.0).then_some(lim.velocity),
+                }
+            });
+            Some(JointMeta {
+                name: joint.name.clone(),
+                joint_type,
+                limit,
+            })
+        })
+        .collect()
+}
+
+fn default_joint_targets(joint_meta: &[JointMeta]) -> BTreeMap<String, JointTarget> {
+    joint_meta
+        .iter()
+        .map(|meta| (meta.name.clone(), JointTarget::Free))
+        .collect()
 }
 
 enum SimCommand {
     Load {
         model_id: String,
         structure: ModelStructure,
-        options: UrdfLoadOptions,
+        options: Box<UrdfLoadOptions>,
         reply: oneshot::Sender<Result<SimStateSnapshot, SimError>>,
     },
     Unload {
@@ -153,10 +256,11 @@ enum SimCommand {
         dt: Option<f64>,
         reply: oneshot::Sender<Result<SimStateSnapshot, SimError>>,
     },
-    #[allow(dead_code)]
-    SetJointTarget {
-        joint_name: String,
-        target: JointTarget,
+    GetJoints {
+        reply: oneshot::Sender<SimJointsSnapshot>,
+    },
+    SetJointTargets {
+        targets: Vec<(String, JointTarget)>,
         reply: oneshot::Sender<Result<SimStateSnapshot, SimError>>,
     },
 }
@@ -220,7 +324,7 @@ impl SimManager {
         structure: ModelStructure,
         params: SimLoadParams,
     ) -> Result<SimStateSnapshot, SimError> {
-        let options = params.to_urdf_load_options();
+        let options = Box::new(params.to_urdf_load_options());
         let (reply_tx, reply_rx) = oneshot::channel();
         self.cmd_tx
             .send(SimCommand::Load {
@@ -333,20 +437,60 @@ impl SimManager {
             .map_err(|_| SimError::Internal("simulation thread dropped reply".to_string()))?
     }
 
+    /// Returns detailed kinematic, dynamic, metadata, and target states for all joints.
+    pub async fn get_joints(&self) -> Result<SimJointsSnapshot, SimError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.cmd_tx
+            .send(SimCommand::GetJoints { reply: reply_tx })
+            .map_err(|_| SimError::Internal("simulation thread has stopped".to_string()))?;
+
+        reply_rx
+            .await
+            .map_err(|_| SimError::Internal("simulation thread dropped reply".to_string()))
+    }
+
     /// Sets an actuator target on a named joint of the currently loaded model.
-    /// Designed to be exposed via REST/WS API in Issue #28.
-    #[allow(dead_code)]
     pub async fn set_joint_target(
         &self,
         joint_name: String,
         target: JointTarget,
     ) -> Result<SimStateSnapshot, SimError> {
-        target.validate()?;
+        self.set_joint_targets(vec![(joint_name, target)]).await
+    }
+
+    /// Sets actuator targets for multiple joints atomically.
+    ///
+    /// All entries are validated (non-empty, unique names, finite/valid values,
+    /// existing joints, and actuated joint types for non-`Free` targets) before any
+    /// command is applied to the physics engine.
+    pub async fn set_joint_targets(
+        &self,
+        targets: Vec<(String, JointTarget)>,
+    ) -> Result<SimStateSnapshot, SimError> {
+        if targets.is_empty() {
+            return Err(SimError::InvalidArgument(
+                "targets must not be empty".to_string(),
+            ));
+        }
+        let mut seen: HashSet<&str> = HashSet::with_capacity(targets.len());
+        for (name, target) in &targets {
+            if name.trim().is_empty() {
+                return Err(SimError::InvalidArgument(
+                    "joint name must not be empty".to_string(),
+                ));
+            }
+            if !seen.insert(name.as_str()) {
+                return Err(SimError::InvalidArgument(format!(
+                    "duplicate joint name '{name}' in batch target request"
+                )));
+            }
+            target.validate()?;
+        }
+
         let (reply_tx, reply_rx) = oneshot::channel();
         self.cmd_tx
-            .send(SimCommand::SetJointTarget {
-                joint_name,
-                target,
+            .send(SimCommand::SetJointTargets {
+                targets,
                 reply: reply_tx,
             })
             .map_err(|_| SimError::Internal("simulation thread has stopped".to_string()))?;
@@ -396,6 +540,58 @@ fn build_snapshot(
     }
 }
 
+fn build_joints_snapshot(
+    engine: &dyn PhysicsEngine,
+    loaded_model: Option<&LoadedModelState>,
+) -> SimJointsSnapshot {
+    let sim_time = engine.sim_time();
+    let Some(active) = loaded_model else {
+        return SimJointsSnapshot {
+            model_id: None,
+            sim_time,
+            joints: Vec::new(),
+        };
+    };
+
+    let state_map: HashMap<String, sim_physics::JointState> = engine
+        .get_joint_states()
+        .into_iter()
+        .map(|js| (js.name.clone(), js))
+        .collect();
+
+    let joints = active
+        .joint_meta
+        .iter()
+        .map(|meta| {
+            let (position, velocity, effort) = state_map
+                .get(&meta.name)
+                .map(|s| (s.position, s.velocity, s.effort))
+                .unwrap_or((0.0, 0.0, 0.0));
+            let target = active
+                .joint_targets
+                .get(&meta.name)
+                .copied()
+                .unwrap_or(JointTarget::Free);
+            SimJointInfo {
+                name: meta.name.clone(),
+                joint_type: meta.joint_type,
+                actuated: meta.joint_type.is_actuated(),
+                limit: meta.limit,
+                position,
+                velocity,
+                effort,
+                target,
+            }
+        })
+        .collect();
+
+    SimJointsSnapshot {
+        model_id: Some(active.model_id.clone()),
+        sim_time,
+        joints,
+    }
+}
+
 fn run_sim_loop(
     factory: EngineFactory,
     dt: f64,
@@ -426,12 +622,8 @@ fn run_sim_loop(
                     Ok(loaded) => {
                         *engine = next_engine;
                         *status = SimStatus::Paused;
-                        *loaded_model = Some(LoadedModelState {
-                            model_id,
-                            structure,
-                            options,
-                            loaded,
-                        });
+                        *loaded_model =
+                            Some(LoadedModelState::new(model_id, structure, *options, loaded));
                         let snap =
                             build_snapshot(engine.as_ref(), *status, dt, loaded_model.as_ref());
                         let _ = state_tx.send(snap.clone());
@@ -481,6 +673,7 @@ fn run_sim_loop(
                     load_urdf_into_engine(next_engine.as_mut(), &active.structure, &active.options)
                         .map(|reloaded| {
                             active.loaded = reloaded;
+                            active.reset_targets();
                         })
                 } else {
                     Ok(())
@@ -525,34 +718,52 @@ fn run_sim_loop(
                     }
                 }
             }
-            SimCommand::SetJointTarget {
-                joint_name,
-                target,
-                reply,
-            } => {
-                let Some(active) = loaded_model.as_ref() else {
+            SimCommand::GetJoints { reply } => {
+                let snap = build_joints_snapshot(engine.as_ref(), loaded_model.as_ref());
+                let _ = reply.send(snap);
+            }
+            SimCommand::SetJointTargets { targets, reply } => {
+                let Some(active) = loaded_model.as_mut() else {
                     let _ = reply.send(Err(SimError::InvalidArgument(
                         "no model is currently loaded".to_string(),
                     )));
                     return;
                 };
-                let Some(handle) = active.loaded.joint_handle(&joint_name) else {
-                    let _ = reply.send(Err(SimError::NotFound(format!(
-                        "joint '{joint_name}' not found in loaded model"
-                    ))));
-                    return;
-                };
-                match engine.set_joint_target(handle, target) {
-                    Ok(()) => {
-                        let snap =
-                            build_snapshot(engine.as_ref(), *status, dt, loaded_model.as_ref());
-                        let _ = state_tx.send(snap.clone());
-                        let _ = reply.send(Ok(snap));
+
+                // Phase 1: pre-validate every target before mutating physics state so
+                // invalid requests never leave partially applied commands.
+                let mut resolved = Vec::with_capacity(targets.len());
+                for (joint_name, target) in targets {
+                    let Some(handle) = active.loaded.joint_handle(&joint_name) else {
+                        let _ = reply.send(Err(SimError::NotFound(format!(
+                            "joint '{joint_name}' not found in loaded model"
+                        ))));
+                        return;
+                    };
+                    if let Some(meta) = active.joint_meta_by_name(&joint_name) {
+                        if !meta.joint_type.is_actuated() && !matches!(target, JointTarget::Free) {
+                            let _ = reply.send(Err(SimError::InvalidArgument(format!(
+                                "joint '{joint_name}' of type {:?} cannot be actuated",
+                                meta.joint_type
+                            ))));
+                            return;
+                        }
                     }
-                    Err(err) => {
-                        let _ = reply.send(Err(SimError::from(err)));
-                    }
+                    resolved.push((joint_name, handle, target));
                 }
+
+                // Phase 2: apply all validated commands atomically.
+                for (joint_name, handle, target) in resolved {
+                    if let Err(err) = engine.set_joint_target(handle, target) {
+                        let _ = reply.send(Err(SimError::from(err)));
+                        return;
+                    }
+                    active.joint_targets.insert(joint_name, target);
+                }
+
+                let snap = build_snapshot(engine.as_ref(), *status, dt, loaded_model.as_ref());
+                let _ = state_tx.send(snap.clone());
+                let _ = reply.send(Ok(snap));
             }
         }
     };

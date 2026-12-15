@@ -37,6 +37,52 @@ export interface StepSimOptions {
   dt?: number;
 }
 
+export type JointTarget =
+  | { mode: 'free' }
+  | {
+      mode: 'position';
+      target: number;
+      stiffness?: number;
+      damping?: number;
+      max_force?: number;
+    }
+  | {
+      mode: 'velocity';
+      target: number;
+      damping?: number;
+      max_force?: number;
+    }
+  | {
+      mode: 'torque';
+      effort: number;
+    };
+
+export type NamedJointTarget = JointTarget & { name: string };
+
+export interface SimJointLimit {
+  lower: number;
+  upper: number;
+  max_effort?: number;
+  max_velocity?: number;
+}
+
+export interface SimJointInfo {
+  name: string;
+  joint_type: 'revolute' | 'continuous' | 'prismatic' | 'fixed' | 'spherical' | 'floating';
+  actuated: boolean;
+  limit?: SimJointLimit;
+  position: number;
+  velocity: number;
+  effort: number;
+  target: JointTarget;
+}
+
+export interface SimJointsSnapshot {
+  model_id: string | null;
+  sim_time: number;
+  joints: SimJointInfo[];
+}
+
 function normalizeBaseUrl(baseUrl: string): string {
   return baseUrl.endsWith('/') ? baseUrl.slice(0, -1) : baseUrl;
 }
@@ -149,5 +195,47 @@ export async function stepSimulation(
     : { method: 'POST' };
 
   const response = await ensureOk(await fetch(`${prefix}/api/sim/step`, init));
+  return (await response.json()) as SimState;
+}
+
+export async function getSimulationJoints(baseUrl = ''): Promise<SimJointsSnapshot> {
+  const prefix = normalizeBaseUrl(baseUrl);
+  const response = await ensureOk(
+    await fetch(`${prefix}/api/sim/joints`, {
+      method: 'GET',
+    }),
+  );
+  return (await response.json()) as SimJointsSnapshot;
+}
+
+export async function setJointTarget(
+  jointName: string,
+  target: JointTarget,
+  baseUrl = '',
+): Promise<SimState> {
+  const prefix = normalizeBaseUrl(baseUrl);
+  const encodedName = encodeURIComponent(jointName);
+  const response = await ensureOk(
+    await fetch(`${prefix}/api/sim/joints/${encodedName}/target`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(target),
+    }),
+  );
+  return (await response.json()) as SimState;
+}
+
+export async function setJointTargets(
+  targets: NamedJointTarget[],
+  baseUrl = '',
+): Promise<SimState> {
+  const prefix = normalizeBaseUrl(baseUrl);
+  const response = await ensureOk(
+    await fetch(`${prefix}/api/sim/joints/targets`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ targets }),
+    }),
+  );
   return (await response.json()) as SimState;
 }

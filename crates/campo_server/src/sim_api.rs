@@ -1,15 +1,22 @@
 use axum::body::Bytes;
-use axum::extract::State;
+use axum::extract::{Path as AxumPath, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
-use sim_physics::Pose;
+use sim_physics::{JointTarget, Pose};
 use sim_urdf::ModelStorageError;
 
-use crate::sim_manager::{SimError, SimLoadParams, SimStateSnapshot};
+use crate::sim_manager::{SimError, SimJointsSnapshot, SimLoadParams, SimStateSnapshot};
 use crate::AppState;
+
+/// Default PD proportional gain used when omitted in a `position` target request.
+const DEFAULT_POSITION_STIFFNESS: f64 = 100.0;
+/// Default PD derivative gain used when omitted in a `position` target request.
+const DEFAULT_POSITION_DAMPING: f64 = 10.0;
+/// Default damping gain used when omitted in a `velocity` target request.
+const DEFAULT_VELOCITY_DAMPING: f64 = 10.0;
 
 #[derive(Serialize)]
 struct ErrorBody {
@@ -103,6 +110,67 @@ struct StepSimRequest {
     dt: Option<f64>,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+enum JointTargetRequest {
+    Free,
+    Position {
+        target: f64,
+        stiffness: Option<f64>,
+        damping: Option<f64>,
+        max_force: Option<f64>,
+    },
+    Velocity {
+        target: f64,
+        damping: Option<f64>,
+        max_force: Option<f64>,
+    },
+    Torque {
+        effort: f64,
+    },
+}
+
+impl JointTargetRequest {
+    fn into_joint_target(self) -> JointTarget {
+        match self {
+            Self::Free => JointTarget::Free,
+            Self::Position {
+                target,
+                stiffness,
+                damping,
+                max_force,
+            } => JointTarget::Position {
+                target,
+                stiffness: stiffness.unwrap_or(DEFAULT_POSITION_STIFFNESS),
+                damping: damping.unwrap_or(DEFAULT_POSITION_DAMPING),
+                max_force,
+            },
+            Self::Velocity {
+                target,
+                damping,
+                max_force,
+            } => JointTarget::Velocity {
+                target,
+                damping: damping.unwrap_or(DEFAULT_VELOCITY_DAMPING),
+                max_force,
+            },
+            Self::Torque { effort } => JointTarget::Torque { effort },
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct NamedJointTargetRequest {
+    name: String,
+    #[serde(flatten)]
+    target: JointTargetRequest,
+}
+
+#[derive(Debug, Deserialize)]
+struct SetJointTargetsRequest {
+    targets: Vec<NamedJointTargetRequest>,
+}
+
 pub(crate) fn router() -> Router<AppState> {
     Router::new()
         .route("/api/sim/load", post(load_sim_handler))
@@ -112,6 +180,12 @@ pub(crate) fn router() -> Router<AppState> {
         .route("/api/sim/reset", post(reset_sim_handler))
         .route("/api/sim/step", post(step_sim_handler))
         .route("/api/sim/state", get(get_sim_state_handler))
+        .route("/api/sim/joints", get(get_sim_joints_handler))
+        .route("/api/sim/joints/targets", post(set_joint_targets_handler))
+        .route(
+            "/api/sim/joints/:name/target",
+            put(set_joint_target_handler),
+        )
 }
 
 async fn load_sim_handler(
@@ -205,4 +279,53 @@ async fn step_sim_handler(
 
 async fn get_sim_state_handler(State(state): State<AppState>) -> Json<SimStateSnapshot> {
     Json(state.sim_manager.snapshot())
+}
+
+async fn get_sim_joints_handler(
+    State(state): State<AppState>,
+) -> Result<Json<SimJointsSnapshot>, SimApiError> {
+    let joints = state.sim_manager.get_joints().await?;
+    Ok(Json(joints))
+}
+
+async fn set_joint_target_handler(
+    State(state): State<AppState>,
+    AxumPath(name): AxumPath<String>,
+    body: Bytes,
+) -> Result<Json<SimStateSnapshot>, SimApiError> {
+    if body.is_empty() {
+        return Err(SimApiError::bad_request("request body is required"));
+    }
+
+    let req: JointTargetRequest = serde_json::from_slice(&body).map_err(|e| {
+        SimApiError::bad_request(format!("invalid joint target request payload: {e}"))
+    })?;
+
+    let snapshot = state
+        .sim_manager
+        .set_joint_target(name, req.into_joint_target())
+        .await?;
+    Ok(Json(snapshot))
+}
+
+async fn set_joint_targets_handler(
+    State(state): State<AppState>,
+    body: Bytes,
+) -> Result<Json<SimStateSnapshot>, SimApiError> {
+    if body.is_empty() {
+        return Err(SimApiError::bad_request("request body is required"));
+    }
+
+    let req: SetJointTargetsRequest = serde_json::from_slice(&body).map_err(|e| {
+        SimApiError::bad_request(format!("invalid joint targets request payload: {e}"))
+    })?;
+
+    let targets = req
+        .targets
+        .into_iter()
+        .map(|entry| (entry.name, entry.target.into_joint_target()))
+        .collect();
+
+    let snapshot = state.sim_manager.set_joint_targets(targets).await?;
+    Ok(Json(snapshot))
 }

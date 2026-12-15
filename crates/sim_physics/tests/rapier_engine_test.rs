@@ -909,3 +909,381 @@ fn restitution_controls_bounce_height() {
         "bouncy sphere (max_z={max_bouncy_z:.3}) should bounce higher than dead sphere (max_z={max_dead_z:.3})"
     );
 }
+
+#[test]
+fn joint_type_is_actuated_classification() {
+    assert!(JointType::Revolute.is_actuated());
+    assert!(JointType::Continuous.is_actuated());
+    assert!(JointType::Prismatic.is_actuated());
+    assert!(!JointType::Fixed.is_actuated());
+    assert!(!JointType::Spherical.is_actuated());
+    assert!(!JointType::Floating.is_actuated());
+}
+
+#[test]
+fn prismatic_joint_effort_sign_velocity_and_max_force_clamp() {
+    let mut engine = RapierPhysicsEngine::new(); // gravity = [0, 0, -9.81]
+
+    let rail = engine
+        .add_body(RigidBodyDesc::fixed("rail").with_pose(Pose::from_position([0.0, 0.0, 2.0])))
+        .unwrap();
+    let carriage = engine
+        .add_body(
+            RigidBodyDesc::dynamic("carriage")
+                .with_pose(Pose::from_position([0.0, 0.0, 2.0]))
+                .with_mass_properties(MassProperties::from_mass(1.0))
+                .with_can_sleep(false),
+        )
+        .unwrap();
+
+    let joint = engine
+        .add_joint(
+            JointDesc::new("lift_z", JointType::Prismatic, rail, carriage)
+                .with_axis([0.0, 0.0, 1.0])
+                .with_limit(JointLimit {
+                    lower: -1.0,
+                    upper: 1.0,
+                    max_effort: Some(30.0),
+                    max_velocity: None,
+                }),
+        )
+        .unwrap();
+
+    // 1. Hold carriage at 0.25m against gravity: requires +m*g = +9.81 N along +Z
+    engine
+        .set_joint_target(
+            joint,
+            JointTarget::Position {
+                target: 0.25,
+                stiffness: 600.0,
+                damping: 50.0,
+                max_force: None,
+            },
+        )
+        .unwrap();
+    step_n(&mut engine, 480, DT);
+    let held = engine.get_joint_state(joint).unwrap();
+    assert!(
+        (held.position - 0.25).abs() < 0.03,
+        "expected prismatic position near 0.25, got {}",
+        held.position
+    );
+    assert!(
+        (held.effort - 9.81).abs() < 0.8,
+        "expected prismatic holding force near +9.81 N, got {:.3} N",
+        held.effort
+    );
+
+    // 2. Clamp max_force below gravity (3.0 N < 9.81 N): carriage cannot hold and effort <= 3.0 N
+    engine
+        .set_joint_target(
+            joint,
+            JointTarget::Position {
+                target: 0.5,
+                stiffness: 600.0,
+                damping: 50.0,
+                max_force: Some(3.0),
+            },
+        )
+        .unwrap();
+    step_n(&mut engine, 120, DT);
+    let clamped = engine.get_joint_state(joint).unwrap();
+    assert!(
+        clamped.effort.abs() <= 3.15,
+        "prismatic motor effort should clamp to <= 3.0 N, got {:.3} N",
+        clamped.effort
+    );
+    assert!(
+        clamped.position < 0.1,
+        "carriage with max_force=3.0 N should drop under 9.81 N gravity, got pos={:.3}",
+        clamped.position
+    );
+
+    // 3. Velocity control in zero gravity converges to target linear velocity
+    let mut zero_g = RapierPhysicsEngine::with_gravity([0.0, 0.0, 0.0]).unwrap();
+    let r2 = zero_g.add_body(RigidBodyDesc::fixed("rail")).unwrap();
+    let c2 = zero_g
+        .add_body(
+            RigidBodyDesc::dynamic("carriage")
+                .with_mass_properties(MassProperties::from_mass(1.0))
+                .with_can_sleep(false),
+        )
+        .unwrap();
+    let j2 = zero_g
+        .add_joint(
+            JointDesc::new("slide_x", JointType::Prismatic, r2, c2).with_axis([1.0, 0.0, 0.0]),
+        )
+        .unwrap();
+    zero_g
+        .set_joint_target(
+            j2,
+            JointTarget::Velocity {
+                target: 0.8,
+                damping: 10.0,
+                max_force: Some(25.0),
+            },
+        )
+        .unwrap();
+    step_n(&mut zero_g, 240, DT);
+    let vel_state = zero_g.get_joint_state(j2).unwrap();
+    assert!(
+        (vel_state.velocity - 0.8).abs() < 0.08,
+        "expected prismatic velocity near 0.8 m/s, got {:.3}",
+        vel_state.velocity
+    );
+}
+
+#[test]
+fn revolute_and_prismatic_torque_clamps_to_limit_max_effort() {
+    let mut engine = RapierPhysicsEngine::with_gravity([0.0, 0.0, 0.0]).unwrap();
+
+    let base = engine.add_body(RigidBodyDesc::fixed("base")).unwrap();
+    let rotor = engine
+        .add_body(
+            RigidBodyDesc::dynamic("rotor")
+                .with_mass_properties(MassProperties {
+                    mass: 1.0,
+                    center_of_mass: [0.0, 0.0, 0.0],
+                    inertia: Some(InertiaTensor::diagonal(0.5, 0.5, 0.5)),
+                })
+                .with_can_sleep(false),
+        )
+        .unwrap();
+    let rev = engine
+        .add_joint(
+            JointDesc::new("rev", JointType::Continuous, base, rotor)
+                .with_axis([0.0, 0.0, 1.0])
+                .with_limit(JointLimit {
+                    lower: -PI,
+                    upper: PI,
+                    max_effort: Some(1.5),
+                    max_velocity: None,
+                }),
+        )
+        .unwrap();
+
+    let slider = engine
+        .add_body(
+            RigidBodyDesc::dynamic("slider")
+                .with_mass_properties(MassProperties::from_mass(2.0))
+                .with_can_sleep(false),
+        )
+        .unwrap();
+    let pris = engine
+        .add_joint(
+            JointDesc::new("pris", JointType::Prismatic, base, slider)
+                .with_axis([1.0, 0.0, 0.0])
+                .with_limit(JointLimit {
+                    lower: -5.0,
+                    upper: 5.0,
+                    max_effort: Some(2.0),
+                    max_velocity: None,
+                }),
+        )
+        .unwrap();
+
+    // Positive over-limit torque/force commands
+    engine
+        .set_joint_target(rev, JointTarget::Torque { effort: 25.0 })
+        .unwrap();
+    engine
+        .set_joint_target(pris, JointTarget::Torque { effort: -50.0 })
+        .unwrap();
+
+    step_n(&mut engine, 120, DT); // 0.5s
+
+    let rev_state = engine.get_joint_state(rev).unwrap();
+    let pris_state = engine.get_joint_state(pris).unwrap();
+    assert!((rev_state.effort - 1.5).abs() < 1e-9);
+    assert!((pris_state.effort - (-2.0)).abs() < 1e-9);
+
+    // Expected angular velocity: alpha * t = (1.5 / 0.5) * 0.5 = 1.5 rad/s
+    assert!(
+        (rev_state.velocity - 1.5).abs() < 0.1,
+        "clamped revolute velocity should be ~1.5 rad/s, got {:.3}",
+        rev_state.velocity
+    );
+    // Expected linear velocity: a * t = (-2.0 / 2.0) * 0.5 = -0.5 m/s
+    assert!(
+        (pris_state.velocity - (-0.5)).abs() < 0.05,
+        "clamped prismatic velocity should be ~-0.5 m/s, got {:.3}",
+        pris_state.velocity
+    );
+}
+
+#[test]
+fn revolute_pd_position_respects_limit_max_effort_and_zero_max_force() {
+    let mut engine = RapierPhysicsEngine::new(); // gravity = [0, 0, -9.81]
+    let base = engine
+        .add_body(RigidBodyDesc::fixed("base").with_pose(Pose::from_position([0.0, 0.0, 2.0])))
+        .unwrap();
+    let arm = engine
+        .add_body(
+            RigidBodyDesc::dynamic("arm")
+                .with_pose(Pose::from_position([0.5, 0.0, 2.0]))
+                .with_mass_properties(MassProperties {
+                    mass: 1.0,
+                    center_of_mass: [0.0, 0.0, 0.0],
+                    inertia: Some(InertiaTensor::diagonal(0.02, 0.02, 0.02)),
+                })
+                .with_can_sleep(false),
+        )
+        .unwrap();
+    // Needs 4.905 Nm to hold horizontally; limit max_effort = 1.2 Nm
+    let joint = engine
+        .add_joint(
+            JointDesc::new("shoulder", JointType::Revolute, base, arm)
+                .with_anchors(Pose::identity(), Pose::from_position([-0.5, 0.0, 0.0]))
+                .with_axis([0.0, -1.0, 0.0])
+                .with_limit(JointLimit {
+                    lower: -FRAC_PI_2,
+                    upper: FRAC_PI_2,
+                    max_effort: Some(1.2),
+                    max_velocity: None,
+                }),
+        )
+        .unwrap();
+
+    // Target requests higher max_force (50.0), but limit.max_effort (1.2) must cap it
+    engine
+        .set_joint_target(
+            joint,
+            JointTarget::Position {
+                target: 0.0,
+                stiffness: 500.0,
+                damping: 30.0,
+                max_force: Some(50.0),
+            },
+        )
+        .unwrap();
+    step_n(&mut engine, 120, DT);
+    let capped = engine.get_joint_state(joint).unwrap();
+    assert!(
+        capped.effort.abs() <= 1.3,
+        "effort should be capped by limit.max_effort=1.2, got {:.3}",
+        capped.effort
+    );
+    assert!(
+        capped.position < -0.1,
+        "under-powered arm should sag below horizontal, got {:.3}",
+        capped.position
+    );
+
+    // Zero max_force produces zero motor effort
+    engine
+        .set_joint_target(
+            joint,
+            JointTarget::Position {
+                target: 0.5,
+                stiffness: 500.0,
+                damping: 30.0,
+                max_force: Some(0.0),
+            },
+        )
+        .unwrap();
+    step_n(&mut engine, 30, DT);
+    let zero_force = engine.get_joint_state(joint).unwrap();
+    assert!(
+        zero_force.effort.abs() < 1e-6,
+        "max_force=0 must produce 0 effort, got {:.6}",
+        zero_force.effort
+    );
+}
+
+#[test]
+fn non_actuated_joints_reject_motor_commands_but_allow_free() {
+    let mut engine = RapierPhysicsEngine::with_gravity([0.0, 0.0, 0.0]).unwrap();
+    let base = engine.add_body(RigidBodyDesc::fixed("base")).unwrap();
+
+    for (name, jt) in [
+        ("fixed_j", JointType::Fixed),
+        ("spherical_j", JointType::Spherical),
+        ("floating_j", JointType::Floating),
+    ] {
+        let child = engine
+            .add_body(
+                RigidBodyDesc::dynamic(format!("{name}_child"))
+                    .with_mass_properties(MassProperties::from_mass(1.0)),
+            )
+            .unwrap();
+        let handle = engine
+            .add_joint(JointDesc::new(name, jt, base, child))
+            .unwrap();
+
+        assert_eq!(engine.set_joint_target(handle, JointTarget::Free), Ok(()));
+        assert_eq!(
+            engine.set_joint_target(
+                handle,
+                JointTarget::Position {
+                    target: 0.5,
+                    stiffness: 10.0,
+                    damping: 2.0,
+                    max_force: None,
+                },
+            ),
+            Err(PhysicsError::UnsupportedJointType(jt))
+        );
+        assert_eq!(
+            engine.set_joint_target(
+                handle,
+                JointTarget::Velocity {
+                    target: 1.0,
+                    damping: 2.0,
+                    max_force: None,
+                },
+            ),
+            Err(PhysicsError::UnsupportedJointType(jt))
+        );
+        assert_eq!(
+            engine.set_joint_target(handle, JointTarget::Torque { effort: 1.0 }),
+            Err(PhysicsError::UnsupportedJointType(jt))
+        );
+    }
+}
+
+#[test]
+fn sleeping_body_wakes_up_on_joint_target_command() {
+    let mut engine = RapierPhysicsEngine::with_gravity([0.0, 0.0, 0.0]).unwrap();
+    let base = engine.add_body(RigidBodyDesc::fixed("base")).unwrap();
+    let link = engine
+        .add_body(
+            RigidBodyDesc::dynamic("sleepy_link")
+                .with_mass_properties(MassProperties {
+                    mass: 1.0,
+                    center_of_mass: [0.0, 0.0, 0.0],
+                    inertia: Some(InertiaTensor::diagonal(0.05, 0.05, 0.05)),
+                })
+                .with_can_sleep(true),
+        )
+        .unwrap();
+    let joint = engine
+        .add_joint(
+            JointDesc::new("sleepy_hinge", JointType::Revolute, base, link)
+                .with_axis([0.0, 0.0, 1.0]),
+        )
+        .unwrap();
+
+    // Let the dynamic body fall asleep completely (2+ seconds stationary)
+    step_n(&mut engine, 600, DT);
+
+    // Command a new position target — body must wake up and converge
+    engine
+        .set_joint_target(
+            joint,
+            JointTarget::Position {
+                target: 0.7,
+                stiffness: 60.0,
+                damping: 8.0,
+                max_force: Some(20.0),
+            },
+        )
+        .unwrap();
+    step_n(&mut engine, 360, DT);
+
+    let state = engine.get_joint_state(joint).unwrap();
+    assert!(
+        (state.position - 0.7).abs() < 0.05,
+        "sleeping body should wake up and track target 0.7 rad, got {:.4}",
+        state.position
+    );
+}
