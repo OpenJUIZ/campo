@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -18,6 +19,15 @@ pub const MAX_STEP_COUNT: u32 = 10_000;
 
 /// Factory function that constructs an engine-agnostic [`PhysicsEngine`] instance.
 pub type EngineFactory = Box<dyn Fn() -> Box<dyn PhysicsEngine> + Send + Sync>;
+
+/// Observer notified synchronously whenever the physics engine advances a step or resets.
+pub trait SimStepObserver: Send + Sync {
+    /// Invoked immediately after a single physics step of `dt` seconds completes.
+    fn on_step(&self, dt: f64);
+
+    /// Invoked when the simulation world is reset, loaded, or unloaded.
+    fn on_reset(&self);
+}
 
 /// Execution state of the simulation loop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -281,8 +291,28 @@ impl SimManager {
         )
     }
 
+    /// Creates a new [`SimManager`] using the default `rapier3d` backend, 60 Hz timestep,
+    /// and a step synchronization observer (e.g. `SimStepEC` driver).
+    pub fn new_with_observer(observer: Arc<dyn SimStepObserver>) -> Result<Self, SimError> {
+        Self::with_factory_and_observer(
+            Box::new(|| Box::new(RapierPhysicsEngine::new())),
+            DEFAULT_SIM_DT,
+            Some(observer),
+        )
+    }
+
     /// Creates a new [`SimManager`] with a custom [`PhysicsEngine`] factory and fixed timestep `dt`.
     pub fn with_factory(factory: EngineFactory, dt: f64) -> Result<Self, SimError> {
+        Self::with_factory_and_observer(factory, dt, None)
+    }
+
+    /// Creates a new [`SimManager`] with a custom [`PhysicsEngine`] factory, fixed timestep `dt`,
+    /// and an optional [`SimStepObserver`].
+    pub fn with_factory_and_observer(
+        factory: EngineFactory,
+        dt: f64,
+        observer: Option<Arc<dyn SimStepObserver>>,
+    ) -> Result<Self, SimError> {
         validate_dt(dt)?;
 
         let initial_snapshot = SimStateSnapshot {
@@ -300,7 +330,7 @@ impl SimManager {
         std::thread::Builder::new()
             .name("campo-sim-loop".to_string())
             .spawn(move || {
-                run_sim_loop(factory, dt, cmd_rx, state_tx);
+                run_sim_loop(factory, dt, cmd_rx, state_tx, observer);
             })
             .map_err(|e| SimError::Internal(format!("failed to spawn simulation thread: {e}")))?;
 
@@ -597,12 +627,24 @@ fn run_sim_loop(
     dt: f64,
     cmd_rx: mpsc::Receiver<SimCommand>,
     state_tx: watch::Sender<SimStateSnapshot>,
+    observer: Option<Arc<dyn SimStepObserver>>,
 ) {
     let mut engine = factory();
     let mut status = SimStatus::Paused;
     let mut loaded_model: Option<LoadedModelState> = None;
     let step_duration = Duration::from_secs_f64(dt);
     let mut next_tick = Instant::now() + step_duration;
+
+    let notify_step = |step_dt: f64| {
+        if let Some(obs) = observer.as_ref() {
+            obs.on_step(step_dt);
+        }
+    };
+    let notify_reset = || {
+        if let Some(obs) = observer.as_ref() {
+            obs.on_reset();
+        }
+    };
 
     let handle_command = |cmd: SimCommand,
                           engine: &mut Box<dyn PhysicsEngine>,
@@ -624,6 +666,7 @@ fn run_sim_loop(
                         *status = SimStatus::Paused;
                         *loaded_model =
                             Some(LoadedModelState::new(model_id, structure, *options, loaded));
+                        notify_reset();
                         let snap =
                             build_snapshot(engine.as_ref(), *status, dt, loaded_model.as_ref());
                         let _ = state_tx.send(snap.clone());
@@ -647,6 +690,7 @@ fn run_sim_loop(
                     *engine = factory();
                     *status = SimStatus::Paused;
                     *loaded_model = None;
+                    notify_reset();
                 }
                 let snap = build_snapshot(engine.as_ref(), *status, dt, loaded_model.as_ref());
                 let _ = state_tx.send(snap.clone());
@@ -683,6 +727,7 @@ fn run_sim_loop(
                     Ok(()) => {
                         *engine = next_engine;
                         *status = SimStatus::Paused;
+                        notify_reset();
                         let snap =
                             build_snapshot(engine.as_ref(), *status, dt, loaded_model.as_ref());
                         let _ = state_tx.send(snap.clone());
@@ -701,9 +746,12 @@ fn run_sim_loop(
                 let step_dt = custom_dt.unwrap_or(dt);
                 let mut err_out = None;
                 for _ in 0..steps {
-                    if let Err(err) = engine.step(step_dt) {
-                        err_out = Some(SimError::from(err));
-                        break;
+                    match engine.step(step_dt) {
+                        Ok(()) => notify_step(step_dt),
+                        Err(err) => {
+                            err_out = Some(SimError::from(err));
+                            break;
+                        }
                     }
                 }
                 match err_out {
@@ -793,6 +841,7 @@ fn run_sim_loop(
                     ),
                     Err(RecvTimeoutError::Timeout) => {
                         if engine.step(dt).is_ok() {
+                            notify_step(dt);
                             let snap =
                                 build_snapshot(engine.as_ref(), status, dt, loaded_model.as_ref());
                             let _ = state_tx.send(snap);

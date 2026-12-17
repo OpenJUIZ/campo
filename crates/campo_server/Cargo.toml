@@ -8,9 +8,11 @@ license.workspace = true
 axum = { version = "0.7.7", features = ["ws", "multipart"] }
 juiz_app = { git = "https://github.com/OpenJUIZ/juiz.git", default-features = false }
 juiz_core = { git = "https://github.com/OpenJUIZ/juiz.git", default-features = false }
+libloading = "0.8"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sim_physics = { path = "../sim_physics" }
+sim_step_ec = { path = "../sim_step_ec" }
 sim_urdf = { path = "../sim_urdf" }
 tokio = { version = "1.40", features = ["full"] }
 tower-http = { version = "0.6", features = ["fs"] }

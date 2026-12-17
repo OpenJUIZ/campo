@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/campo_server",
     "crates/sim_physics",
+    "crates/sim_step_ec",
     "crates/sim_urdf",
 ]
 

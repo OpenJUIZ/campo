@@ -291,10 +291,12 @@ dependencies = [
  "futures-util",
  "juiz_app",
  "juiz_core",
+ "libloading",
  "reqwest",
  "serde",
  "serde_json",
  "sim_physics",
+ "sim_step_ec",
  "sim_urdf",
  "tokio",
  "tokio-tungstenite",
@@ -2555,6 +2557,14 @@ dependencies = [
  "serde_json",
  "sim_urdf",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "sim_step_ec"
+version = "0.1.0"
+dependencies = [
+ "juiz_core",
+ "serde_json",
 ]
 
 [[package]]
