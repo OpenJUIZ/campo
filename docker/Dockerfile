@@ -14,7 +14,7 @@ WORKDIR /app
 
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
-RUN cargo build --release --bin campo_server
+RUN cargo build --release -p campo_server -p sim_step_ec
 
 # Stage 3: Runtime
 FROM debian:bookworm-slim AS runtime
@@ -23,14 +23,16 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
-RUN mkdir -p /app/static /data
+RUN mkdir -p /app/static /data /usr/local/lib/campo
 
 COPY --from=rust-builder /app/target/release/campo_server /usr/local/bin/campo_server
+COPY --from=rust-builder /app/target/release/libsim_step_ec.so /usr/local/lib/campo/libsim_step_ec.so
 COPY --from=frontend-builder /app/frontend/dist /app/static
 
 ENV PORT=3000
 ENV CAMPO_STATIC_DIR=/app/static
 ENV CAMPO_DATA_DIR=/data
+ENV CAMPO_EC_PLUGIN_DIR=/usr/local/lib/campo
 
 EXPOSE 3000
 

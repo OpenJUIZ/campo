@@ -1,0 +1,12 @@
+[package]
+name = "sim_step_ec"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+juiz_core = { git = "https://github.com/OpenJUIZ/juiz.git", default-features = false }
+serde_json = "1.0"
