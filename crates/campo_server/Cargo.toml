@@ -20,6 +20,7 @@ tower-http = { version = "0.6", features = ["fs"] }
 [dev-dependencies]
 futures-util = "0.3"
 reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "rustls-tls-native-roots"] }
+test_juiz_plugin = { path = "../test_juiz_plugin" }
 tokio-tungstenite = "0.24"
 zip = { version = "9", default-features = false, features = ["deflate"] }
 

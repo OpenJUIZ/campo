@@ -1,0 +1,12 @@
+[package]
+name = "test_juiz_plugin"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+juiz_sdk = { git = "https://github.com/OpenJUIZ/juiz.git", default-features = false }
