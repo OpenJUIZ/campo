@@ -5,6 +5,7 @@ members = [
     "crates/sim_physics",
     "crates/sim_step_ec",
     "crates/sim_urdf",
+    "crates/test_juiz_plugin",
 ]
 
 [workspace.package]

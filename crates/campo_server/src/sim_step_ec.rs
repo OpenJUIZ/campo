@@ -25,13 +25,6 @@ const PLUGIN_FILENAME: &str = "libsim_step_ec.so";
 #[cfg(target_os = "windows")]
 const PLUGIN_FILENAME: &str = "sim_step_ec.dll";
 
-#[cfg(target_os = "macos")]
-const HASHED_PLUGIN_PREFIX_SUFFIX: (&str, &str) = ("libsim_step_ec-", ".dylib");
-#[cfg(target_os = "linux")]
-const HASHED_PLUGIN_PREFIX_SUFFIX: (&str, &str) = ("libsim_step_ec-", ".so");
-#[cfg(target_os = "windows")]
-const HASHED_PLUGIN_PREFIX_SUFFIX: (&str, &str) = ("sim_step_ec-", ".dll");
-
 /// Handle driving `SimStepEC` instances loaded inside a `juiz_core::prelude::System`
 /// via the `sim_step_ec` dynamic plugin.
 pub struct PluginSimStepDriver {
@@ -174,14 +167,50 @@ fn file_mtime(path: &Path) -> SystemTime {
         .unwrap_or(SystemTime::UNIX_EPOCH)
 }
 
-fn find_newest_in_cargo_build_dir(build_dir: &Path) -> Option<PathBuf> {
-    let pkg_dir = build_dir.join("sim_step_ec");
+/// Returns the platform-specific shared library filename for `crate_name`
+/// (e.g. `libsim_step_ec.so` on Linux, `libsim_step_ec.dylib` on macOS, `sim_step_ec.dll` on Windows).
+pub fn cdylib_filename(crate_name: &str) -> String {
+    #[cfg(target_os = "macos")]
+    {
+        format!("lib{crate_name}.dylib")
+    }
+    #[cfg(target_os = "linux")]
+    {
+        format!("lib{crate_name}.so")
+    }
+    #[cfg(target_os = "windows")]
+    {
+        format!("{crate_name}.dll")
+    }
+}
+
+fn hashed_cdylib_prefix_suffix(crate_name: &str) -> (String, &'static str) {
+    #[cfg(target_os = "macos")]
+    {
+        (format!("lib{crate_name}-"), ".dylib")
+    }
+    #[cfg(target_os = "linux")]
+    {
+        (format!("lib{crate_name}-"), ".so")
+    }
+    #[cfg(target_os = "windows")]
+    {
+        (format!("{crate_name}-"), ".dll")
+    }
+}
+
+fn find_newest_in_cargo_build_dir(
+    build_dir: &Path,
+    crate_name: &str,
+    filename: &str,
+) -> Option<PathBuf> {
+    let pkg_dir = build_dir.join(crate_name);
     let entries = fs::read_dir(&pkg_dir).ok()?;
     let mut best: Option<(SystemTime, PathBuf)> = None;
 
     for entry in entries.flatten() {
         let out_dir = entry.path().join("out");
-        let candidate = out_dir.join(PLUGIN_FILENAME);
+        let candidate = out_dir.join(filename);
         if candidate.is_file() {
             let mtime = file_mtime(&candidate);
             if best.as_ref().is_none_or(|(prev, _)| mtime >= *prev) {
@@ -193,8 +222,12 @@ fn find_newest_in_cargo_build_dir(build_dir: &Path) -> Option<PathBuf> {
     best.map(|(_, dir)| dir)
 }
 
-fn stage_hashed_plugin_from_deps(deps_dir: &Path) -> Option<PathBuf> {
-    let (prefix, suffix) = HASHED_PLUGIN_PREFIX_SUFFIX;
+fn stage_hashed_plugin_from_deps(
+    deps_dir: &Path,
+    crate_name: &str,
+    filename: &str,
+) -> Option<PathBuf> {
+    let (prefix, suffix) = hashed_cdylib_prefix_suffix(crate_name);
     let entries = fs::read_dir(deps_dir).ok()?;
     let mut best: Option<(SystemTime, PathBuf)> = None;
 
@@ -206,7 +239,7 @@ fn stage_hashed_plugin_from_deps(deps_dir: &Path) -> Option<PathBuf> {
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        if name.starts_with(prefix) && name.ends_with(suffix) {
+        if name.starts_with(&prefix) && name.ends_with(suffix) {
             let mtime = file_mtime(&path);
             if best.as_ref().is_none_or(|(prev, _)| mtime >= *prev) {
                 best = Some((mtime, path));
@@ -215,9 +248,13 @@ fn stage_hashed_plugin_from_deps(deps_dir: &Path) -> Option<PathBuf> {
     }
 
     let (_, newest_file) = best?;
-    let stage_dir = std::env::temp_dir().join(format!("campo_ec_plugin_{}", std::process::id()));
+    let stage_dir = std::env::temp_dir().join(format!(
+        "campo_plugin_{}_{}",
+        crate_name,
+        std::process::id()
+    ));
     fs::create_dir_all(&stage_dir).ok()?;
-    let dest = stage_dir.join(PLUGIN_FILENAME);
+    let dest = stage_dir.join(filename);
     let _ = fs::remove_file(&dest);
 
     #[cfg(unix)]
@@ -229,45 +266,49 @@ fn stage_hashed_plugin_from_deps(deps_dir: &Path) -> Option<PathBuf> {
     Some(stage_dir)
 }
 
-fn probe_profile_dir(profile_dir: &Path) -> Option<PathBuf> {
-    if profile_dir.join(PLUGIN_FILENAME).is_file() {
+fn probe_profile_dir(profile_dir: &Path, crate_name: &str, filename: &str) -> Option<PathBuf> {
+    if profile_dir.join(filename).is_file() {
         return Some(profile_dir.to_path_buf());
     }
     let build_dir = profile_dir.join("build");
     if build_dir.is_dir() {
-        if let Some(found) = find_newest_in_cargo_build_dir(&build_dir) {
+        if let Some(found) = find_newest_in_cargo_build_dir(&build_dir, crate_name, filename) {
             return Some(found);
         }
     }
     let deps_dir = profile_dir.join("deps");
-    if deps_dir.join(PLUGIN_FILENAME).is_file() {
+    if deps_dir.join(filename).is_file() {
         return Some(deps_dir);
     }
     if deps_dir.is_dir() {
-        if let Some(staged) = stage_hashed_plugin_from_deps(&deps_dir) {
+        if let Some(staged) = stage_hashed_plugin_from_deps(&deps_dir, crate_name, filename) {
             return Some(staged);
         }
     }
     None
 }
 
-/// Locates the directory containing the compiled `sim_step_ec` shared library (`libsim_step_ec.so` / `.dylib` / `.dll`).
-pub fn locate_sim_step_ec_plugin_dir() -> Result<PathBuf> {
-    if let Some(env_dir) = std::env::var_os("CAMPO_EC_PLUGIN_DIR").filter(|v| !v.is_empty()) {
-        let dir = PathBuf::from(env_dir);
-        if dir.join(PLUGIN_FILENAME).is_file() {
-            return Ok(dir);
+/// Locates the directory containing the compiled shared library for `crate_name`
+/// (supporting both standard Cargo `target/<profile>` / `deps` layouts and Cargo build-dir layouts).
+pub fn locate_cdylib_dir(crate_name: &str, env_var: Option<&str>) -> Result<PathBuf> {
+    let filename = cdylib_filename(crate_name);
+
+    if let Some(var_name) = env_var {
+        if let Some(env_dir) = std::env::var_os(var_name).filter(|v| !v.is_empty()) {
+            let dir = PathBuf::from(env_dir);
+            if dir.join(&filename).is_file() {
+                return Ok(dir);
+            }
+            return Err(anyhow!(
+                "{var_name}='{}' does not contain {filename}",
+                dir.display()
+            ));
         }
-        return Err(anyhow!(
-            "CAMPO_EC_PLUGIN_DIR='{}' does not contain {}",
-            dir.display(),
-            PLUGIN_FILENAME
-        ));
     }
 
     if let Ok(exe_path) = std::env::current_exe() {
         if let Some(exe_dir) = exe_path.parent() {
-            if exe_dir.join(PLUGIN_FILENAME).is_file() {
+            if exe_dir.join(&filename).is_file() {
                 return Ok(exe_dir.to_path_buf());
             }
 
@@ -275,11 +316,13 @@ pub fn locate_sim_step_ec_plugin_dir() -> Result<PathBuf> {
             // and Cargo build-dir layouts (`target/<profile>/build/<pkg>/<hash>/out/<exe>`).
             for ancestor in exe_dir.ancestors() {
                 if ancestor.file_name().and_then(|n| n.to_str()) == Some("build") {
-                    if let Some(found) = find_newest_in_cargo_build_dir(ancestor) {
+                    if let Some(found) =
+                        find_newest_in_cargo_build_dir(ancestor, crate_name, &filename)
+                    {
                         return Ok(found);
                     }
                 }
-                if let Some(found) = probe_profile_dir(ancestor) {
+                if let Some(found) = probe_profile_dir(ancestor, crate_name, &filename) {
                     return Ok(found);
                 }
             }
@@ -287,21 +330,38 @@ pub fn locate_sim_step_ec_plugin_dir() -> Result<PathBuf> {
     }
 
     let docker_default = PathBuf::from("/usr/local/lib/campo");
-    if docker_default.join(PLUGIN_FILENAME).is_file() {
+    if docker_default.join(&filename).is_file() {
         return Ok(docker_default);
     }
 
     let workspace_target = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
     for profile in ["debug", "release"] {
-        if let Some(found) = probe_profile_dir(&workspace_target.join(profile)) {
+        if let Some(found) =
+            probe_profile_dir(&workspace_target.join(profile), crate_name, &filename)
+        {
             return Ok(found);
         }
     }
 
-    Err(anyhow!(
-        "could not locate {} (set CAMPO_EC_PLUGIN_DIR or build the sim_step_ec crate)",
-        PLUGIN_FILENAME
-    ))
+    match env_var {
+        Some(var_name) => Err(anyhow!(
+            "could not locate {filename} (set {var_name} or build the {crate_name} crate)"
+        )),
+        None => Err(anyhow!(
+            "could not locate {filename} (build the {crate_name} crate)"
+        )),
+    }
+}
+
+/// Locates the full file path to the compiled shared library for `crate_name`.
+pub fn locate_cdylib_path(crate_name: &str) -> Result<PathBuf> {
+    let dir = locate_cdylib_dir(crate_name, None)?;
+    Ok(dir.join(cdylib_filename(crate_name)))
+}
+
+/// Locates the directory containing the compiled `sim_step_ec` shared library (`libsim_step_ec.so` / `.dylib` / `.dll`).
+pub fn locate_sim_step_ec_plugin_dir() -> Result<PathBuf> {
+    locate_cdylib_dir("sim_step_ec", Some("CAMPO_EC_PLUGIN_DIR"))
 }
 
 fn enrich_manifest_for_sim_step_ec(mut manifest: Value, plugin_dir: &Path) -> Result<Value> {
